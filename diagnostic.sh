@@ -1,10 +1,10 @@
 #!/usr/bin/env bash
-# Linux Incident Diagnostic v1.1 - Debian/RHEL - audit en lecture seule
+# Linux Incident Diagnostic v1.2 - Debian/RHEL - audit en lecture seule
 set -u
 set -o pipefail
 export LC_ALL=C
 umask 077
-VERSION='1.1.0'
+DIAG_VERSION='1.2.0'
 VERBOSE=0
 SUMMARY=()
 SERVICE='' URL='' HOST='' PORT='' CHECK_PATH='' SINCE='2 hours ago' OUT='' 
@@ -74,18 +74,18 @@ skip(){ SKIPPED+=("$*"); printf '[NON TESTE] %s\n' "$*"; }
 run(){ printf '\n$'; printf ' %q' "$@"; printf '\n'; if has timeout; then timeout 8s "$@" || true; else "$@" || true; fi; }
 show_limited(){ local lines="$1"; shift; if has timeout; then timeout 8s "$@" 2>&1 | head -n "$lines" || true; else "$@" 2>&1 | head -n "$lines" || true; fi; }
 header 'CONTEXTE'
-printf 'Version: %s | Date: %s | Hostname: %s | UID: %s\n' "$VERSION" "$(date -Is)" "$(hostname -f 2>/dev/null || hostname)" "$EUID"
+printf 'Version: %s | Date: %s | Hostname: %s | UID: %s\n' "$DIAG_VERSION" "$(date -Is)" "$(hostname -f 2>/dev/null || hostname)" "$EUID"
 printf 'Rapport: %s\n' "$OUT"
 [[ "$EUID" == 0 ]] || warn 'Sans root: journaux, sockets et certains diagnostics potentiellement incomplets'
 [[ -r /etc/os-release ]] && { . /etc/os-release; printf 'OS: %s\n' "${PRETTY_NAME:-inconnu}"; }
-brief "$(hostname -f 2>/dev/null || hostname) | ${PRETTY_NAME:-Linux} | $(uptime -p)"
+brief "Version $DIAG_VERSION | $(hostname -f 2>/dev/null || hostname) | ${PRETTY_NAME:-Linux} | $(uptime -p)"
 run uname -r
 run uptime
 run who -b
 header 'STOCKAGE ET MONTAGES'
 run df -hPT
 if disk=$(timeout 8s df -hPT -x tmpfs -x devtmpfs 2>&1); then
- while IFS= read -r line; do brief "$line"; done < <(printf '%s\n' "$disk" | awk 'NR>1 {printf "%-20s %5s utilises | %s libres\n",$7,$6,$5}')
+ while IFS= read -r line; do status=OK; use=$(awk '{print $2}' <<< "$line"); use=${use%\%}; [[ "$use" =~ ^[0-9]+$ ]] && { if ((use>=90)); then status=ALERTE; elif ((use>=80)); then status=ATTENTION; warn "Disque a surveiller: $line"; fi; }; if ((!VERBOSE)); then human "$status" "$line"; fi; done < <(printf '%s\n' "$disk" | awk 'NR>1 {printf "%-20s %5s | total %s | libre %s\n",$7,$6,$3,$5}')
 else skip 'Lecture des disques incomplete'; fi
 run df -iP
 if has findmnt; then run findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS; fi
@@ -113,6 +113,11 @@ header 'CPU / RAM / SWAP / PROCESSUS'
 run free -h
 brief "$(free -h | awk '/^Mem:/ {print "RAM: " $7 " disponibles / " $2} /^Swap:/ {print "Swap: " $3 " utilises / " $2}' | paste -sd ';' -)"
 brief "Charge (1/5/15 min): $(cut -d' ' -f1-3 /proc/loadavg) | CPU: $(nproc)"
+cpu_sample(){ awk '/^cpu / {for(i=2;i<=9;i++) t+=$i; print t,$5+$6; exit}' /proc/stat; }
+read -r t1 i1 < <(cpu_sample); sleep 1; read -r t2 i2 < <(cpu_sample)
+if ((t2>t1)); then
+ cpu=$((100*(t2-t1-i2+i1)/(t2-t1))); brief "CPU utilise: $cpu% (echantillon 1 seconde)"; ((cpu>=90)) && warn "CPU >=90% sur un echantillon"; fi
+brief "$(awk '/MemTotal:/ {t=$2} /MemAvailable:/ {a=$2} /SwapTotal:/ {s=$2} /SwapFree:/ {f=$2} END {if(t) printf "RAM utilisee: %.0f%%",100*(t-a)/t; if(s) printf " | Swap utilisee: %.0f%%",100*(s-f)/s; else printf " | Swap absente"}' /proc/meminfo)"
 run cat /proc/pressure/cpu
 run cat /proc/pressure/memory
 run cat /proc/pressure/io
@@ -135,8 +140,33 @@ if has systemctl && [[ -d /run/systemd/system ]]; then
  show_limited 83 systemctl --no-pager --plain list-units --type=service --state=running
  printf '\nTimers (max 40):\n'
  show_limited 43 systemctl --no-pager --plain list-timers --all
- failed_count=$(systemctl --no-legend --plain --failed --type=service 2>/dev/null | grep -c '\.service' || true)
- ((failed_count > 0)) && note "$failed_count service(s) systemd en echec (a qualifier)"
+ # Inventaire des unites connues et locales, sans demarrer de service.
+ if inventory=$(timeout 8s systemctl list-unit-files --type=service --no-legend --no-pager --plain 2>&1) && loaded=$(timeout 8s systemctl list-units --all --type=service --no-legend --no-pager --plain 2>&1); then
+ printf '\nInventaire des services installes:\n%s\n' "$inventory"
+ while read -r unit enabled; do
+   [[ "$unit" == *.service && "$unit" != *@.service ]] || continue
+   case "$unit" in
+     apache*|httpd*|nginx*|haproxy*|caddy*|traefik*|tomcat*|php*fpm*|gunicorn*|uvicorn*|nodejs*|postgresql*|mariadb*|mysql*|mongod*|oracle*|redis*|memcached*|rabbitmq*|kafka*|docker*|podman*|containerd*|zabbix*|prometheus*|grafana*|alloy*|node-exporter*|ssh*|cron*|chrony*|snmpd*|firewalld*|fail2ban*) ;;
+     *) [[ -f "/etc/systemd/system/$unit" || -f "/usr/local/lib/systemd/system/$unit" ]] || continue;;
+   esac
+   state=$(awk -v u="$unit" '$1==u {print $3 "/" $4; exit}' <<< "$loaded")
+   state=${state:-inactive/non-charge}
+   case "$state" in active/running) status=OK;; active/exited) status=INFO;; failed/*) status=ALERTE;; *) status=INFO;; esac
+   if ((!VERBOSE)); then human "$status" "$unit | $state | $enabled"; fi
+   printf '%s | %s | %s\n' "$unit" "$state" "$enabled"
+ done < <(printf '%s\n' "$inventory" | awk '{print $1,$2}')
+ else skip 'Inventaire systemd indisponible'; fi
+ if failed=$(timeout 8s systemctl --no-legend --plain --failed --type=service 2>&1); then
+ while read -r unit rest; do
+   [[ "$unit" == *.service ]] || continue
+   note "Service en echec: $unit"
+   run systemctl show "$unit" -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts
+   if logs=$(timeout 8s journalctl -u "$unit" --since "$SINCE" --no-pager -n 25 -o short-iso 2>&1); then
+     printf '%s\n' "$logs"; while IFS= read -r line; do brief "$line"; done < <(printf '%s\n' "$logs" | tail -n 5)
+   else skip "Journal inaccessible: $unit"; fi
+   brief "Investigation: journalctl -u $unit -n 100 --no-pager"
+ done <<< "$failed"
+ else skip 'Liste des services en echec inaccessible'; fi
  if [[ -n "$SERVICE" ]]; then
    unit="$SERVICE"; [[ "$unit" == *.service ]] || unit="${unit}.service"
    state=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)
@@ -197,6 +227,20 @@ if has podman; then
  printf '\nPodman (contexte utilisateur courant, max 60):\n'
  show_limited 63 podman ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
 fi
+header 'DOCKER COMPOSE / PROJETS'
+if has docker && timeout 6s docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
+ if projects=$(timeout 8s docker ps -a --filter label=com.docker.compose.project --format '{{.Label "com.docker.compose.project"}} | {{.Label "com.docker.compose.project.working_dir"}} | {{.Label "com.docker.compose.project.config_files"}}' 2>&1); then
+   printf '%s\n' "$projects"; while IFS= read -r line; do [[ -n "$line" ]] && brief "$line"; done < <(printf '%s\n' "$projects" | sort -u)
+ else skip 'Labels Compose indisponibles'; fi
+fi
+# Recherche bornee, sans traverser les montages ni suivre les liens.
+roots=(); for d in /opt /srv /etc /home /root /var/www /usr/local; do [[ -d "$d" ]] && roots+=("$d"); done
+if ((${#roots[@]})); then
+ files=$(timeout 10s find "${roots[@]}" -xdev -maxdepth 7 \( -type d \( -name .git -o -name node_modules -o -name .venv -o -name vendor \) -prune \) -o \( -type f \( -name compose.yml -o -name compose.yaml -o -name docker-compose.yml -o -name docker-compose.yaml \) -print \) 2>/dev/null); rc=$?
+ printf '%s\n' "$files"
+ if [[ -n "$files" ]]; then while IFS= read -r line; do brief "Fichier: $line"; done < <(printf '%s\n' "$files" | head -n 30); else brief 'Aucun fichier Compose standard trouve dans les chemins recherches'; fi
+ ((rc==0)) || skip 'Recherche Compose partielle (delai ou droits)'
+fi
 header 'JOURNAUX / KERNEL'
 if has journalctl; then
  printf '\nJournal erreurs systeme depuis %s (max 80 lignes):\n' "$SINCE"
@@ -215,11 +259,6 @@ if has timedatectl; then run timedatectl status; brief "Synchronisation NTP: $(t
 run cat /proc/sys/fs/file-nr
 run cat /proc/sys/fs/file-max
 run cat /proc/sys/kernel/pid_max
-if has systemctl && [[ -d /run/systemd/system ]]; then
- for svc in postgresql mariadb mysql redis redis-server nginx apache2 httpd docker containerd cron crond; do
-   if systemctl is-active --quiet "${svc}.service" 2>/dev/null; then brief "Service actif: $svc"; fi
- done
-fi
 header 'SYNTHESE / LIMITES'
 printf 'Alertes: %s | Attentions: %s | Tests indisponibles: %s\n' "${#FINDINGS[@]}" "${#WARNINGS[@]}" "${#SKIPPED[@]}"
 for x in "${FINDINGS[@]}"; do printf '[ALERTE] %s\n' "$x"; done

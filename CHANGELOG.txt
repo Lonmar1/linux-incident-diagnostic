@@ -5,3 +5,14 @@
 - Docker absent considere non applicable.
 - Correction du test DNS et limitation de certains appels df.
 - Validation Bash et execution en conteneur Linux ; Debian/RHEL systemd a valider.
+
+
+1.2.0
+- Inventaire des services systemd connus et locaux, etat et activation au demarrage.
+- Identification nominative des services en echec et derniers journaux associes.
+- CPU sur une seconde, pourcentages RAM et swap, capacite disque.
+- Decouverte Compose par labels Docker et recherche bornee de fichiers standards.
+- Conservation du rapport detaille et des options V1.1.
+Limites : inventaire non exhaustif, Podman rootless non couvert globalement,
+correlation causale non automatique. Validation systemd/Docker sur VM requise.
+
