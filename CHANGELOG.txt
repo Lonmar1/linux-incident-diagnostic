@@ -1,4 +1,4 @@
-1.1.0
+V1.1.0
 - Affichage compact par defaut, couleurs sur terminal.
 - Mode --verbose et rapport technique conserve.
 - Erreurs recentes du journal comptabilisees comme attentions.
@@ -6,8 +6,7 @@
 - Correction du test DNS et limitation de certains appels df.
 - Validation Bash et execution en conteneur Linux ; Debian/RHEL systemd a valider.
 
-
-1.2.0
+V1.2.0
 - Inventaire des services systemd connus et locaux, etat et activation au demarrage.
 - Identification nominative des services en echec et derniers journaux associes.
 - CPU sur une seconde, pourcentages RAM et swap, capacite disque.
@@ -16,3 +15,15 @@
 Limites : inventaire non exhaustif, Podman rootless non couvert globalement,
 correlation causale non automatique. Validation systemd/Docker sur VM requise.
 
+V1.3.0
+- Classification des services, exclusion des alias, instances systemd chargees.
+- Identification des oneshot statiques et affichage limite des timers.
+- Signatures d'erreurs et pistes d'investigation.
+- Inventaire TLS X509, dates, empreintes SHA256, references Apache/Nginx/HAProxy.
+- Comparaison avec certificat presente sur 443 local ou --tls HOTE:PORT.
+- --cert-dir CHEMIN pour ajouter un repertoire.
+- Compose: distinction fichier trouve / projet identifie par labels.
+- Affichage des conteneurs et reduction des faux positifs de montages virtuels RO.
+Limites: premier certificat par fichier, keystores non ouverts, directives textuelles
+non equivalentes a la configuration effective, pas de validation de chaine/SAN.
+Tests systemd, Docker et RHEL a realiser sur VM.
