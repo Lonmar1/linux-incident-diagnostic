@@ -1,0 +1,29 @@
+MODE OPERATOIRE - LINUX INCIDENT DIAGNOSTIC v1.0.0
+
+1. Deposer diagnostic.sh dans un depot GitLab prive.
+2. Copier son URL RAW (de preference un tag/version fixe).
+3. Sur le serveur en incident :
+
+   wget -qO /tmp/diagnostic.sh 'URL_RAW_GITLAB'
+   less /tmp/diagnostic.sh
+   sudo bash /tmp/diagnostic.sh
+
+4. Avec un service et une URL de sante :
+
+   sudo bash /tmp/diagnostic.sh --service nginx --url https://application.example.org/health
+
+5. Avec une dependance distante :
+
+   sudo bash /tmp/diagnostic.sh --host db.example.org --port 5432
+
+6. Avec un chemin local :
+
+   sudo bash /tmp/diagnostic.sh --path /var/lib/application --since '30 minutes ago'
+
+7. Lire en PRIORITE la section SYNTHESE / LIMITES en fin de rapport.
+   Revenir ensuite sur la section associee a chaque alerte.
+
+8. Ne pas partager le rapport brut sans relire/masquer les informations sensibles.
+
+ATTENTION : outil d'investigation en lecture seule, sans redemarrage ni correction.
+Un diagnostic systeme normal ne prouve pas que l'application fonctionne.
