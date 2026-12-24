@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
-# Linux Incident Diagnostic v1.0 - Debian/RHEL - audit en lecture seule
+# Linux Incident Diagnostic v1.1 - Debian/RHEL - audit en lecture seule
 set -u
 set -o pipefail
 export LC_ALL=C
 umask 077
-VERSION='1.0.0'
+VERSION='1.1.0'
+VERBOSE=0
+SUMMARY=()
 SERVICE='' URL='' HOST='' PORT='' CHECK_PATH='' SINCE='2 hours ago' OUT='' 
 WARNINGS=() ; FINDINGS=() ; SKIPPED=()
 usage() {
@@ -17,6 +19,7 @@ Usage: bash diagnostic.sh [options]
   --path CHEMIN        Chemin local a verifier (ex: /var/lib/app)
   --since '2 hours ago' Fenetre journalctl, par defaut 2 heures
   --output FICHIER     Emplacement du rapport (defaut: /tmp/...)
+  --verbose            Affiche aussi les commandes et sorties brutes
   --help               Affiche l'aide
 Exemples:
   sudo bash diagnostic.sh
@@ -35,6 +38,7 @@ while (($#)); do
        --service) SERVICE="$2";; --url) URL="$2";; --host) HOST="$2";;
        --port) PORT="$2";; --path) CHECK_PATH="$2";; --since) SINCE="$2";; --output) OUT="$2";;
      esac; shift 2;;
+   --verbose) VERBOSE=1; shift;;
    --help|-h) usage; exit 0;;
    *) fail "Option inconnue: $1";;
  esac
@@ -51,12 +55,19 @@ fi
 if [[ -z "$OUT" ]]; then
  OUT="$(mktemp "/tmp/diagnostic-$(hostname -s 2>/dev/null | tr -cd 'A-Za-z0-9_.-')-XXXXXXXX.txt")" || fail 'Impossible de creer le rapport'
 else
- (umask 077; : >> "$OUT") || fail 'Impossible d ecrire le rapport'; chmod 600 "$OUT" 2>/dev/null || true
+ (umask 077; set -o noclobber; : > "$OUT") || fail 'Impossible d ecrire le rapport'; chmod 600 "$OUT" 2>/dev/null || true
 fi
 exec 3>&1
-exec > >(tee "$OUT") 2>&1
+exec >>"$OUT" 2>&1
+if ((VERBOSE)); then exec > >(tee -a "$OUT" >&3) 2>&1; fi
+color=0; [[ -t 3 && -z "${NO_COLOR:-}" ]] && color=1
+human(){ local status="$1"; shift; local c=36; case "$status" in OK) c=32;; ALERTE) c=31;; ATTENTION) c=33;; esac
+ if ((color)); then printf '\033[%sm[%-10s]\033[0m %s\n' "$c" "$status" "$*" >&3; else printf '[%-10s] %s\n' "$status" "$*" >&3; fi
+}
+brief(){ SUMMARY+=("$*"); if ((!VERBOSE)); then human INFO "$*"; fi; }
+
 has(){ command -v "$1" >/dev/null 2>&1; }
-header(){ printf '\n========== %s ==========\n' "$1"; }
+header(){ if ((!VERBOSE)); then printf '\n--- %s ---\n' "$1" >&3; fi; printf '\n========== %s ==========\n' "$1"; }
 note(){ FINDINGS+=("$*"); printf '[ALERTE] %s\n' "$*"; }
 warn(){ WARNINGS+=("$*"); printf '[ATTENTION] %s\n' "$*"; }
 skip(){ SKIPPED+=("$*"); printf '[NON TESTE] %s\n' "$*"; }
@@ -67,21 +78,25 @@ printf 'Version: %s | Date: %s | Hostname: %s | UID: %s\n' "$VERSION" "$(date -I
 printf 'Rapport: %s\n' "$OUT"
 [[ "$EUID" == 0 ]] || warn 'Sans root: journaux, sockets et certains diagnostics potentiellement incomplets'
 [[ -r /etc/os-release ]] && { . /etc/os-release; printf 'OS: %s\n' "${PRETTY_NAME:-inconnu}"; }
+brief "$(hostname -f 2>/dev/null || hostname) | ${PRETTY_NAME:-Linux} | $(uptime -p)"
 run uname -r
 run uptime
 run who -b
 header 'STOCKAGE ET MONTAGES'
 run df -hPT
+if disk=$(timeout 8s df -hPT -x tmpfs -x devtmpfs 2>&1); then
+ while IFS= read -r line; do brief "$line"; done < <(printf '%s\n' "$disk" | awk 'NR>1 {printf "%-20s %5s utilises | %s libres\n",$7,$6,$5}')
+else skip 'Lecture des disques incomplete'; fi
 run df -iP
 if has findmnt; then run findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS; fi
 while read -r use mount; do
   [[ "$use" =~ ^[0-9]+$ ]] || continue
   ((use >= 90)) && note "Occupation disque >=90%: $mount ($use%)"
-done < <(df -P 2>/dev/null | awk 'NR>1 {gsub(/%/,"",$5); print $5, $6}')
+done < <(timeout 8s df -P 2>/dev/null | awk 'NR>1 {gsub(/%/,"",$5); print $5, $6}')
 while read -r use mount; do
   [[ "$use" =~ ^[0-9]+$ ]] || continue
   ((use >= 90)) && note "Occupation inodes >=90%: $mount ($use%)"
-done < <(df -iP 2>/dev/null | awk 'NR>1 {gsub(/%/,"",$5); print $5, $6}')
+done < <(timeout 8s df -iP 2>/dev/null | awk 'NR>1 {gsub(/%/,"",$5); print $5, $6}')
 if has findmnt; then
   while IFS='|' read -r mount opts; do
     [[ ",$opts," == *,ro,* ]] && warn "Montage en lecture seule: $mount"
@@ -96,6 +111,8 @@ if [[ -n "$CHECK_PATH" ]]; then
 fi
 header 'CPU / RAM / SWAP / PROCESSUS'
 run free -h
+brief "$(free -h | awk '/^Mem:/ {print "RAM: " $7 " disponibles / " $2} /^Swap:/ {print "Swap: " $3 " utilises / " $2}' | paste -sd ';' -)"
+brief "Charge (1/5/15 min): $(cut -d' ' -f1-3 /proc/loadavg) | CPU: $(nproc)"
 run cat /proc/pressure/cpu
 run cat /proc/pressure/memory
 run cat /proc/pressure/io
@@ -112,6 +129,7 @@ fi
 header 'SYSTEMD / SERVICES / TIMERS'
 if has systemctl && [[ -d /run/systemd/system ]]; then
  run systemctl is-system-running
+ brief "Etat systemd: $(timeout 8s systemctl is-system-running 2>/dev/null || true)"
  run systemctl --no-pager --plain --failed
  printf '\nServices actifs (max 80):\n'
  show_limited 83 systemctl --no-pager --plain list-units --type=service --state=running
@@ -124,27 +142,29 @@ if has systemctl && [[ -d /run/systemd/system ]]; then
    state=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)
    if [[ -z "$state" ]]; then warn "Service introuvable/inaccessible: $unit"
    elif [[ "$state" != active ]]; then note "Service cible $unit: ActiveState=$state"
-   else printf '[OK] Service cible %s actif\n' "$unit"; fi
+   else brief "Service cible $unit actif"; fi
    run systemctl show "$unit" -p LoadState -p ActiveState -p SubState -p Result -p NRestarts -p ExecMainStatus -p MainPID
    printf '\nJournal service cible (max 60 lignes):\n'
    show_limited 60 journalctl --no-pager --since "$SINCE" -u "$unit" -n 60 -o short-iso
  fi
-else skip 'systemd non disponible'; fi
+else skip 'systemd non disponible'; if ((!VERBOSE)); then human NON_TESTE 'systemd non disponible'; fi; fi
 header 'RESEAU / SOCKETS / FIREWALL'
-has ip && { run ip -br addr; run ip route; run ip -6 route; }
-has ss && { printf '\nSockets TCP en ecoute:\n'; show_limited 100 ss -lntp; printf '\nStatistiques sockets:\n'; run ss -s; }
+has ip && { brief "Interfaces: $(ip -br addr | awk '$1!="lo" {print $1 " " $2 " " $3}' | paste -sd ";" -)"; run ip -br addr; run ip route; run ip -6 route; }
+has ss && { if sockets=$(timeout 8s ss -H -lntp 2>&1); then
+ while IFS= read -r line; do brief "$line"; done < <(printf '%s\n' "$sockets" | awk 'NF {p=$6; sub(/^users:\(\("/,"",p); sub(/".*/,"",p); print "TCP " $4 " | " p}' | sort -u | head -n 25)
+ else skip 'Sockets TCP indisponibles'; fi; printf '\nSockets TCP en ecoute:\n'; show_limited 100 ss -lntp; printf '\nStatistiques sockets:\n'; run ss -s; }
 if has resolvectl; then show_limited 60 resolvectl status; elif [[ -r /etc/resolv.conf ]]; then run cat /etc/resolv.conf; fi
-if has firewall-cmd; then run firewall-cmd --state; run firewall-cmd --get-active-zones
+if has firewall-cmd; then brief "Firewalld: $(timeout 8s firewall-cmd --state 2>/dev/null || true)"; run firewall-cmd --state; run firewall-cmd --get-active-zones
 elif has ufw; then run ufw status
 elif has nft; then printf '[INFO] nftables present; regles non affichees (sensibilite/volume)\n'; fi
 if has getenforce; then run getenforce; fi
 if [[ -n "$HOST" ]]; then
  if has getent; then
-   if getent ahosts "$HOST" | head -n 6; then printf '[INFO] Verification DNS effectuee\n'; else note "Resolution DNS impossible: $HOST"; fi
+   if dns=$(timeout 8s getent ahosts "$HOST") && [[ -n "$dns" ]]; then printf '%s\n' "$dns" | head -n 6; brief "Resolution DNS: $HOST OK"; printf '[INFO] Verification DNS effectuee\n'; else note "Resolution DNS impossible: $HOST"; fi
  fi
  if [[ -n "$PORT" ]]; then
    if has timeout && timeout 4s bash -c 'exec 9<>/dev/tcp/$1/$2' _ "$HOST" "$PORT" 2>/dev/null; then
-     printf '[OK] TCP %s:%s accessible\n' "$HOST" "$PORT"
+     brief "TCP $HOST:$PORT accessible"
    else note "Connexion TCP impossible: $HOST:$PORT (DNS/filtrage/ecoute/route possibles)"; fi
  fi
 fi
@@ -158,21 +178,21 @@ if [[ -n "$URL" ]]; then
      http_code=$(printf '%s' "$curl_result" | sed -n 's/^code=\([0-9][0-9][0-9]\).*/\1/p' | head -1)
      if [[ "$http_code" =~ ^[0-9]{3}$ ]] && ((10#$http_code >= 500)); then note "HTTP $http_code (erreur serveur)"
      elif [[ "$http_code" =~ ^[0-9]{3}$ ]] && ((10#$http_code >= 400)); then warn "HTTP $http_code (selon route et authentification, pas necessairement panne)"
-     else printf '[OK TECHNIQUE] Reponse HTTP $http_code, fonctionnalite applicative non garantie\n'; fi
+     else brief "HTTP $http_code : reponse recue, fonctionnalite non garantie"; fi
    fi
  else skip 'curl absent'; fi
 fi
 header 'CONTAINERS'
 if has docker; then
  if has timeout && timeout 6s docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
-  printf 'Docker daemon accessible\n'
+  brief 'Docker daemon accessible'
   show_limited 80 docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
   while IFS='|' read -r name status; do
     [[ -z "$name" ]] && continue
     if [[ "$status" == *unhealthy* || "$status" == Exited* || "$status" == Restarting* || "$status" == Dead* ]]; then note "Conteneur Docker: $name ($status)"; fi
   done < <(timeout 6s docker ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null || true)
  else warn 'Docker installe mais daemon inaccessible ou droits insuffisants'; fi
-else skip 'Docker absent'; fi
+else brief 'Docker non installe (non applicable)'; fi
 if has podman; then
  printf '\nPodman (contexte utilisateur courant, max 60):\n'
  show_limited 63 podman ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
@@ -180,18 +200,24 @@ fi
 header 'JOURNAUX / KERNEL'
 if has journalctl; then
  printf '\nJournal erreurs systeme depuis %s (max 80 lignes):\n' "$SINCE"
- show_limited 80 journalctl --no-pager --since "$SINCE" -p err -n 80 -o short-iso
+ if errors=$(timeout 8s journalctl --quiet --no-pager --since "$SINCE" -p err -n 80 -o short-iso 2>&1); then
+ printf '%s\n' "$errors"
+ if [[ -n "$errors" && "$errors" != '-- No entries --' ]]; then
+  warn "Erreurs journal systeme recentes (max 80): $(printf '%s\n' "$errors" | wc -l) ligne(s)"
+  while IFS= read -r line; do brief "$line"; done < <(printf '%s\n' "$errors" | tail -n 3)
+ else brief 'Aucune erreur systeme retournee sur la periode'; fi
+else skip 'Lecture journal systeme impossible'; fi
  printf '\nEvenements kernel critiques (filtre, max 50):\n'
  if has timeout; then timeout 8s journalctl -k --no-pager --since "$SINCE" -o short-iso 2>/dev/null | grep -Ei 'out of memory|oom|killed process|i/o error|read-only file system|ext4-fs error|xfs.*error|segfault|nvme.*error|blocked for more than|connection tracking table full' | tail -n 50 || true; fi
 else skip 'journalctl absent'; fi
 header 'HORLOGE / LIMITES / AUTRES'
-if has timedatectl; then run timedatectl status; fi
+if has timedatectl; then run timedatectl status; brief "Synchronisation NTP: $(timeout 8s timedatectl show -p NTPSynchronized --value 2>/dev/null || echo inconnue)"; fi
 run cat /proc/sys/fs/file-nr
 run cat /proc/sys/fs/file-max
 run cat /proc/sys/kernel/pid_max
 if has systemctl && [[ -d /run/systemd/system ]]; then
  for svc in postgresql mariadb mysql redis redis-server nginx apache2 httpd docker containerd cron crond; do
-   if systemctl is-active --quiet "${svc}.service" 2>/dev/null; then printf '[ACTIF] %s\n' "$svc"; fi
+   if systemctl is-active --quiet "${svc}.service" 2>/dev/null; then brief "Service actif: $svc"; fi
  done
 fi
 header 'SYNTHESE / LIMITES'
@@ -202,3 +228,11 @@ for x in "${SKIPPED[@]}"; do printf '[NON TESTE] %s\n' "$x"; done
 printf '\nUn etat ACTIF, un port ouvert ou HTTP 200 ne valide pas les fonctionnalites metier.\n'
 printf 'Les dependances (DB, API, LDAP, F5/VIP, ACL reseau) exigent des cibles et tests specifiques.\n'
 printf 'Aucun changement systeme volontaire n a ete effectue. Rapport confidentiel: %s\n' "$OUT"
+
+if ((!VERBOSE)); then
+ printf '\nBILAN : %s alerte(s), %s attention(s), %s non teste(s)\n' "${#FINDINGS[@]}" "${#WARNINGS[@]}" "${#SKIPPED[@]}" >&3
+ for x in "${FINDINGS[@]}"; do human ALERTE "$x"; done
+ for x in "${WARNINGS[@]}"; do human ATTENTION "$x"; done
+ for x in "${SKIPPED[@]}"; do human NON_TESTE "$x"; done
+ printf '\nRapport technique complet : %s\nUn diagnostic systeme ne valide pas les fonctions metier.\n' "$OUT" >&3
+fi

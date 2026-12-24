@@ -1,0 +1,7 @@
+1.1.0
+- Affichage compact par defaut, couleurs sur terminal.
+- Mode --verbose et rapport technique conserve.
+- Erreurs recentes du journal comptabilisees comme attentions.
+- Docker absent considere non applicable.
+- Correction du test DNS et limitation de certains appels df.
+- Validation Bash et execution en conteneur Linux ; Debian/RHEL systemd a valider.
