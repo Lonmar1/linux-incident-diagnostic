@@ -291,23 +291,43 @@ if has openssl; then
    matched=0; for file in "${!cert_fp[@]}"; do if [[ -n "$fp" && "${cert_fp[$file]}" == "$fp" ]]; then important "EMPREINTE IDENTIQUE: $file"; matched=1; fi; done
    ((matched)) || brief 'Aucun fichier inventorie avec cette empreinte'
  done
- brief 'TLS: empreinte identique ne prouve pas le chemin charge; chaine et confiance non validees ici.'
-else skip 'Audit TLS: openssl absent'; fi
+# Disques locaux
+if disk=$(timeout -k 2s 8s df -lhPT -x tmpfs -x devtmpfs -x overlay 2>&1); then
+  printf '%s\n' "$disk"
+  while read -r fs type total used avail pct mount; do
+    use=${pct%\%}
+    [[ "$use" =~ ^[0-9]+$ ]] || continue
+    line=$(printf '%-20s %5s | total %s | libre %s' "$mount" "$pct" "$total" "$avail")
+    status=OK
+    if ((use >= 90)); then
+      status=ALERTE
+      note "Occupation disque >=90%: $mount ($pct)"
+    elif ((use >= 80)); then
+      status=ATTENTION
+      warn "Disque a surveiller: $line"
+    fi
+    human "$status" "$line"
+  done <<< "$disk"
+else
+  skip 'Lecture des disques locaux incomplete'
+fi
 
-header 'STOCKAGE ET MONTAGES'
-run df -hPT
-if disk=$(timeout 8s df -hPT -x tmpfs -x devtmpfs -x overlay 2>&1); then
- while IFS= read -r line; do status=OK; use=$(awk '{print $2}' <<< "$line"); use=${use%\%}; [[ "$use" =~ ^[0-9]+$ ]] && { if ((use>=90)); then status=ALERTE; elif ((use>=80)); then status=ATTENTION; warn "Disque a surveiller: $line"; fi; }; human "$status" "$line"; done < <(printf '%s\n' "$disk" | awk 'NR>1 {printf "%-20s %5s | total %s | libre %s\n",$7,$6,$3,$5}')
-else skip 'Lecture des disques incomplete'; fi
-run df -iP
-if inode_data=$(timeout 8s df -liP -x tmpfs -x devtmpfs 2>/dev/null); then
- brief "Inodes: $(awk 'NR>1 && $5 ~ /%$/ {v=$5; sub(/%/,"",v); if(!n++ || v+0>m){m=v+0;p=$6}} END {if(n) printf "%s%% max (%s)",m,p; else print "non applicable"}' <<< "$inode_data")"
-else skip 'Lecture inodes locaux incomplete'; fi
-if has findmnt; then run findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS; fi
-while read -r use mount; do
-  [[ "$use" =~ ^[0-9]+$ ]] || continue
-  ((use >= 90)) && note "Occupation disque >=90%: $mount ($use%)"
-done < <(timeout 8s df -P -x overlay 2>/dev/null | awk 'NR>1 {gsub(/%/,"",$5); print $5, $6}')
+# Inodes locaux
+if inode_data=$(timeout -k 2s 8s df -liP -x tmpfs -x devtmpfs -x overlay 2>&1); then
+  printf '%s\n' "$inode_data"
+  brief "Inodes: $(awk 'NR>1 && $5 ~ /%$/ {v=$5; sub(/%/,"",v); if(!n++ || v+0>m){m=v+0;p=$6}} END {if(n) printf "%s%% max (%s)",m,p; else print "non applicable"}' <<< "$inode_data")"
+  while read -r fs total used avail pct mount; do
+    use=${pct%\%}
+    [[ "$use" =~ ^[0-9]+$ ]] || continue
+    ((use >= 90)) && note "Occupation inodes >=90%: $mount ($pct)"
+  done <<< "$inode_data"
+else
+  skip 'Lecture des inodes locaux incomplete'
+fi
+
+if has findmnt; then
+  run findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS
+fi
 while read -r use mount; do
   [[ "$use" =~ ^[0-9]+$ ]] || continue
   ((use >= 90)) && note "Occupation inodes >=90%: $mount ($use%)"
