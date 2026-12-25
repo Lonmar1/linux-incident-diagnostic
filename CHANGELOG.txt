@@ -55,3 +55,18 @@ v1.6.0 - Cartographie applicative et diagnostic compact
 - --deep-scan reste combinable ; collecte generale et options de ciblage conservees.
 - Budget standard de 72 lignes avant conclusion ; rapport complet conserve.
 - Recherche bornee, candidats non assimilables a des configurations actives.
+
+v1.6.1 - Candidat de qualification
+- Priorite aux sockets, conteneurs, resultats TLS et anomalies; quota souple.
+- Suppression du double enregistrement brief/human; titres vides masques.
+- Compose: rapprochement des chemins avec labels, exemples en inventaire.
+- TLS: exclusion des CA systeme du scan generique, references conservees;
+  regroupement des alertes par cible logique et empreinte.
+- Docker: etat structure, code de sortie, OOM, health, ports; exit non nul
+  en attention (arret volontaire possible).
+- Stockage: overlay exclu du resume et des alertes de capacite redondantes.
+- Systemd: resultat, code, fragment et executable (sans arguments).
+- Journal: identification partielle des echecs de demarrage historiques.
+- Limites: correlation exhaustive et activation effective des configurations
+  non garanties; rapport brut et synthese peuvent reprendre une meme preuve.
+- RHEL non qualifie; regression sur VM Debian a effectuer.

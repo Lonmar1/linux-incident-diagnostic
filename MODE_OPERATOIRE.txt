@@ -1,4 +1,4 @@
-MODE OPERATOIRE - LINUX INCIDENT DIAGNOSTIC v1.6.0
+MODE OPERATOIRE - LINUX INCIDENT DIAGNOSTIC v1.6.1
 ================================================
 
 1. DIAGNOSTIC STANDARD (depot GitHub de test)

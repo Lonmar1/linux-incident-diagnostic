@@ -4,10 +4,10 @@ set -u
 set -o pipefail
 export LC_ALL=C
 umask 077
-DIAG_VERSION='1.6.0'
+DIAG_VERSION='1.6.1'
 VIEW=standard; CURRENT_SECTION=''
 
-DISPLAY_LINES=0; DISPLAY_LIMIT=72; SECTION_LINES=0; SECTION_LIMIT=8; OMITTED=0; FINAL_PHASE=0
+DISPLAY_LINES=0; DISPLAY_LIMIT=76; SECTION_LINES=0; SECTION_LIMIT=8; OMITTED=0; FINAL_PHASE=0; HEADER_SHOWN=0
 INCIDENTS=(); HINTS=()
 DEEP_SCAN=0
 VERBOSE=0
@@ -87,25 +87,28 @@ visible_section(){
  return 1
 }
 human(){ local status="$1"; shift; local c=36
- if ((!VERBOSE && !FINAL_PHASE)); then
+ if ((!FINAL_PHASE)); then
    printf '[%s] %s\n' "$status" "$*"
+   ((VERBOSE)) && return 0
    visible_section || return 0
-   if [[ "$VIEW" == standard ]] && ((DISPLAY_LINES>=DISPLAY_LIMIT || SECTION_LINES>=SECTION_LIMIT)); then ((OMITTED+=1)); return 0; fi
+   if [[ "$VIEW" == standard && "$status" == INFO && ${PRIORITY:-0} == 0 ]] && ((DISPLAY_LINES>=DISPLAY_LIMIT || SECTION_LINES>=SECTION_LIMIT)); then ((OMITTED+=1)); return 0; fi
+   if ((!HEADER_SHOWN)); then printf '\n--- %s ---\n' "$CURRENT_SECTION" >&3; HEADER_SHOWN=1; ((DISPLAY_LINES+=2)); fi
    ((DISPLAY_LINES+=1)); ((SECTION_LINES+=1))
  fi
  case "$status" in OK) c=32;; ALERTE) c=31;; ATTENTION) c=33;; esac
  if ((color)); then printf '\033[%sm[%-10s]\033[0m %s\n' "$c" "$status" "$*" >&3; else printf '[%-10s] %s\n' "$status" "$*" >&3; fi
 }
-brief(){ printf '[INFO] %s\n' "$*"; SUMMARY+=("$*"); if ((!VERBOSE)); then human INFO "$*"; fi; }
+brief(){ human INFO "$*"; }
+important(){ local PRIORITY=1; human INFO "$*"; }
+detail(){ if [[ "$VIEW" == inventory && $VERBOSE == 0 ]]; then human INFO "$*"; else printf '[INFO] %s\n' "$*"; fi; }
 
 has(){ command -v "$1" >/dev/null 2>&1; }
-header(){ CURRENT_SECTION="$1"; SECTION_LINES=0; SECTION_LIMIT=8; case "$1" in
+header(){ CURRENT_SECTION="$1"; HEADER_SHOWN=0; SECTION_LINES=0; SECTION_LIMIT=8; case "$1" in
  'STOCKAGE ET MONTAGES') SECTION_LIMIT=10;;
  'CERTIFICATS TLS / SSL'|'DOCKER COMPOSE / PROJETS'|'CARTOGRAPHIE APPLICATIVE') SECTION_LIMIT=3;;
  'TACHES PLANIFIEES') SECTION_LIMIT=3;;
  'RESEAU / SOCKETS / FIREWALL') SECTION_LIMIT=6;;
  esac
- if ((!VERBOSE)) && visible_section && { [[ "$VIEW" != standard ]] || ((DISPLAY_LINES<DISPLAY_LIMIT)); }; then printf '\n--- %s ---\n' "$1" >&3; ((DISPLAY_LINES+=2)); fi
  printf '\n========== %s ==========\n' "$1"; }
 
 note(){ FINDINGS+=("$*"); printf '[ALERTE] %s\n' "$*"; }
@@ -123,9 +126,10 @@ run uname -r
 run uptime
 run who -b
 header 'DOCKER COMPOSE / PROJETS'
+declare -A compose_known=()
 if has docker && timeout 6s docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
  if projects=$(timeout 8s docker ps -a --filter label=com.docker.compose.project --format '{{.Label "com.docker.compose.project"}} | {{.Label "com.docker.compose.project.working_dir"}} | {{.Label "com.docker.compose.project.config_files"}}' 2>&1); then
-   printf '%s\n' "$projects"; while IFS= read -r line; do [[ -n "$line" ]] && brief "$line"; done < <(printf '%s\n' "$projects" | sort -u)
+   printf '%s\n' "$projects"; while IFS= read -r line; do [[ -n "$line" ]] || continue; important "Projet Compose identifie (labels): $line"; paths=${line##* | }; IFS=, read -ra configs <<< "$paths"; for f in "${configs[@]}"; do [[ -n "$f" ]] && compose_known["$(readlink -f -- "$f" 2>/dev/null || echo "$f")"]=1; done; done < <(printf '%s\n' "$projects" | sort -u)
  else skip 'Labels Compose indisponibles'; fi
 fi
 # Recherche des montages locaux, y compris partitions dediees.
@@ -147,12 +151,17 @@ all_candidates="$files"
 files=$(printf '%s\n' "$all_candidates" | grep -Ei '/(docker-)?compose[^/]*\.ya?ml$' || true)
 printf '%s\n' "$files"
 if [[ -n "$files" ]]; then
- while IFS= read -r line; do brief "Candidat Compose (deploiement non confirme): $line"; done < <(sort -u <<< "$files")
+ while IFS= read -r line; do
+ [[ -n "$line" ]] || continue
+ real=$(readlink -f -- "$line" 2>/dev/null || echo "$line")
+ [[ -z "${compose_known[$real]:-}" ]] || continue
+ case "$line" in */ansible_collections/*|*/tests/*|*/examples/*) detail "Candidat Compose exemple/test: $line";; *) brief "Candidat Compose (deploiement non confirme): $line";; esac
+ done < <(sort -u <<< "$files")
 else brief 'Aucun candidat Compose trouve dans le perimetre parcouru'; fi
 ((rc==0)) || skip 'Recherche locale Compose/config/TLS partielle (delai ou droits)'
 header 'CARTOGRAPHIE APPLICATIVE'
 for d in /etc/apache2 /etc/httpd /etc/nginx /etc/haproxy /etc/tomcat* /etc/php /etc/php-fpm.d /etc/mysql /etc/my.cnf.d /etc/postgresql /etc/redis; do
- [[ -d "$d" ]] && brief "Configuration presente (activation non confirmee): $d"
+ [[ -d "$d" ]] && detail "Configuration presente (activation non confirmee): $d"
 done
 for d in /etc/apache2/sites-enabled /etc/nginx/sites-enabled /etc/httpd/conf.d /etc/nginx/conf.d; do
  [[ -d "$d" ]] || continue
@@ -160,7 +169,7 @@ for d in /etc/apache2/sites-enabled /etc/nginx/sites-enabled /etc/httpd/conf.d /
 done
 while IFS= read -r f; do
  [[ -n "$f" ]] || continue
- case "$f" in */server.xml|*/context.xml|*/catalina.properties|*/standalone.xml|*/domain.xml|*/application*.properties|*/application*.yml|*/application*.yaml|*/httpd.conf|*/apache2.conf|*/nginx.conf|*/my.cnf|*/postgresql.conf|*/pg_hba.conf|*/redis.conf|*.war) brief "Fichier applicatif candidat: $f";; esac
+ case "$f" in /etc/zabbix/*|*/ansible_collections/*|*/tests/*) continue;; */server.xml|*/context.xml|*/catalina.properties|*/standalone.xml|*/domain.xml|*/application*.properties|*/application*.yml|*/application*.yaml|*/httpd.conf|*/apache2.conf|*/nginx.conf|*/my.cnf|*/postgresql.conf|*/pg_hba.conf|*/redis.conf|*.war) brief "Fichier applicatif candidat: $f";; esac
 done <<< "$all_candidates"
 # Only paths, not full command lines or environment values.
 for proc in /proc/[0-9]*; do
@@ -168,12 +177,12 @@ for proc in /proc/[0-9]*; do
  read -r comm < "$proc/comm" || continue
  case "$comm" in java|apache2|httpd|nginx|haproxy|postgres|mysqld|mariadbd|redis-server|php-fpm*) ;; *) continue;; esac
  cwd=$(readlink "$proc/cwd" 2>/dev/null || true); exe=$(readlink "$proc/exe" 2>/dev/null || true)
- [[ -n "$exe" ]] && printf '%s | executable: %s | cwd: %s\n' "$comm" "$exe" "$cwd"
+ [[ -n "$exe" ]] && { if [[ "$comm" == java ]]; then important "$comm | executable: $exe | cwd: $cwd"; else detail "$comm | executable: $exe | cwd: $cwd"; fi; }
  if [[ "$comm" == java ]]; then
   while IFS= read -r -d '' arg; do
    case "$arg" in -Dcatalina.base=*|-Dcatalina.home=*|-Djboss.server.base.dir=*|-Dspring.config.location=*|-Dspring.config.additional-location=*)
-     val=${arg#*=}; [[ "$val" == /* && -e "$val" ]] && brief "Java chemin actif: $val";;
-    /*.jar|/*.war|/*/server.xml) [[ -f "$arg" ]] && brief "Java fichier actif: $arg";; esac
+     val=${arg#*=}; [[ "$val" == /* && -e "$val" ]] && important "Java chemin actif: $val";;
+    /*.jar|/*.war|/*/server.xml) [[ -f "$arg" ]] && important "Java fichier actif: $arg";; esac
   done < "$proc/cmdline"
  fi
 done
@@ -207,10 +216,10 @@ if has openssl; then
    cert_fp[$real]="$fp"; cert_end[$real]="$end"; ((cert_count+=1))
    printf '%s | %s | %s\n%s\n' "$status" "$real" "$days jours" "$data"
    if [[ -n "${cert_ref[$real]:-}" ]]; then
-     brief "CONFIG: $file | $status | $end | ${cert_ref[$real]}"
+     important "CONFIG: $file | $status | $end | ${cert_ref[$real]}"
       : # Une reference textuelle seule ne confirme pas son activation.
-   elif [[ "$status" != OK ]]; then brief "DISQUE: $file | $status | $end (usage non confirme)"
-   else brief "DISQUE: $file | valide jusqu'au $end"; fi
+   elif [[ "$status" != OK ]]; then important "DISQUE: $file | $status | $end (usage non confirme)"
+   else detail "DISQUE: $file | valide jusqu'au $end"; fi
  }
  # Directives textuelles usuelles; jamais afficher les cles ou le contenu des PEM.
  config_roots=(); for d in /etc/apache2 /etc/httpd /etc/nginx /etc/haproxy; do [[ -d "$d" ]] && config_roots+=("$d"); done
@@ -240,6 +249,9 @@ if has openssl; then
    while IFS= read -r file; do
      [[ -n "$file" ]] || continue
      if [[ -L "$file" && ! -e "$file" ]]; then brief "Lien certificat casse (usage non confirme): $file"; continue; fi
+     real=$(readlink -f -- "$file" 2>/dev/null || echo "$file")
+     case "$real" in /usr/share/ca-certificates/*|/usr/share/pki/*|/etc/pki/ca-trust/*|/etc/ssl/certs/ca-certificates.crt) continue;; esac
+     [[ -z "${cert_seen[$real]:-}" ]] || continue
      ((scanned+=1)); if ((scanned>150 && !DEEP_SCAN || scanned>500)); then skip 'Inventaire TLS borne (150 candidats, 500 en deep-scan)'; break; fi
      case "$file" in *.p12|*.pfx|*.jks|*.jceks|*.keystore) brief "Keystore: $file (non ouvert, mot de passe possible)";; *) cert_info "$file";; esac
    done <<< "$files_tls"
@@ -257,22 +269,26 @@ if has openssl; then
    fi
  fi
  ((${#TLS_TARGETS[@]})) || brief 'Aucun endpoint TLS cible (non applicable au test reseau)' 
- declare -A tested_tls=()
+ declare -A tested_tls=() tls_incidents=()
  for target in "${TLS_TARGETS[@]}"; do
    [[ -z "${tested_tls[$target]:-}" ]] || continue
    tested_tls[$target]=1
    name=${target%:*}; port=${target##*:}; connect="$target"
-   if [[ "$target" == *@local ]]; then port=443; connect=127.0.0.1:443; fi
+   if [[ "$target" == *@local ]]; then port=443; connect=127.0.0.1:443; name=${target%:*}; fi
    data=$(timeout 6s openssl s_client -connect "$connect" -servername "$name" </dev/null 2>/dev/null | openssl x509 -noout -subject -enddate -fingerprint -sha256 2>/dev/null); rc=$?
    if [[ -z "$data" ]]; then
      if [[ "$target" == *@local ]]; then brief "TLS non confirme: $target (port ouvert, protocole ou SNI a verifier)"; else warn "TLS non obtenu: $target (cible explicite)"; fi
      continue
    fi
    fp=$(sed -n 's/.*Fingerprint=//p' <<< "$data"); end=$(sed -n 's/^notAfter=//p' <<< "$data")
-   brief "PRESENTE: $target | $end"; printf '%s\n' "$data"
+   important "PRESENTE: $target | $end"; printf '%s\n' "$data"
    epoch=$(date -d "$end" +%s 2>/dev/null || echo 0); now=$(date +%s)
-   if ((epoch>0 && epoch<=now)); then note "Certificat presente expire: $target"; elif ((epoch>0 && epoch-now<=2592000)); then warn "Certificat presente expire sous 30 jours: $target"; fi
-   matched=0; for file in "${!cert_fp[@]}"; do if [[ -n "$fp" && "${cert_fp[$file]}" == "$fp" ]]; then brief "EMPREINTE IDENTIQUE: $file"; matched=1; fi; done
+   key="${target%@local}|${fp:-$target}"
+   if [[ -z "${tls_incidents[$key]:-}" ]]; then
+     tls_incidents[$key]=1
+     if ((epoch>0 && epoch<=now)); then note "Certificat presente expire: $target"; elif ((epoch>0 && epoch-now<=2592000)); then warn "Certificat presente expire sous 30 jours: $target"; fi
+   fi
+   matched=0; for file in "${!cert_fp[@]}"; do if [[ -n "$fp" && "${cert_fp[$file]}" == "$fp" ]]; then important "EMPREINTE IDENTIQUE: $file"; matched=1; fi; done
    ((matched)) || brief 'Aucun fichier inventorie avec cette empreinte'
  done
  brief 'TLS: empreinte identique ne prouve pas le chemin charge; chaine et confiance non validees ici.'
@@ -280,8 +296,8 @@ else skip 'Audit TLS: openssl absent'; fi
 
 header 'STOCKAGE ET MONTAGES'
 run df -hPT
-if disk=$(timeout 8s df -hPT -x tmpfs -x devtmpfs 2>&1); then
- while IFS= read -r line; do status=OK; use=$(awk '{print $2}' <<< "$line"); use=${use%\%}; [[ "$use" =~ ^[0-9]+$ ]] && { if ((use>=90)); then status=ALERTE; elif ((use>=80)); then status=ATTENTION; warn "Disque a surveiller: $line"; fi; }; if ((!VERBOSE)); then human "$status" "$line"; fi; done < <(printf '%s\n' "$disk" | awk 'NR>1 {printf "%-20s %5s | total %s | libre %s\n",$7,$6,$3,$5}')
+if disk=$(timeout 8s df -hPT -x tmpfs -x devtmpfs -x overlay 2>&1); then
+ while IFS= read -r line; do status=OK; use=$(awk '{print $2}' <<< "$line"); use=${use%\%}; [[ "$use" =~ ^[0-9]+$ ]] && { if ((use>=90)); then status=ALERTE; elif ((use>=80)); then status=ATTENTION; warn "Disque a surveiller: $line"; fi; }; human "$status" "$line"; done < <(printf '%s\n' "$disk" | awk 'NR>1 {printf "%-20s %5s | total %s | libre %s\n",$7,$6,$3,$5}')
 else skip 'Lecture des disques incomplete'; fi
 run df -iP
 if inode_data=$(timeout 8s df -liP -x tmpfs -x devtmpfs 2>/dev/null); then
@@ -291,11 +307,11 @@ if has findmnt; then run findmnt -rn -o TARGET,SOURCE,FSTYPE,OPTIONS; fi
 while read -r use mount; do
   [[ "$use" =~ ^[0-9]+$ ]] || continue
   ((use >= 90)) && note "Occupation disque >=90%: $mount ($use%)"
-done < <(timeout 8s df -P 2>/dev/null | awk 'NR>1 {gsub(/%/,"",$5); print $5, $6}')
+done < <(timeout 8s df -P -x overlay 2>/dev/null | awk 'NR>1 {gsub(/%/,"",$5); print $5, $6}')
 while read -r use mount; do
   [[ "$use" =~ ^[0-9]+$ ]] || continue
   ((use >= 90)) && note "Occupation inodes >=90%: $mount ($use%)"
-done < <(timeout 8s df -iP 2>/dev/null | awk 'NR>1 {gsub(/%/,"",$5); print $5, $6}')
+done < <(timeout 8s df -iP -x overlay 2>/dev/null | awk 'NR>1 {gsub(/%/,"",$5); print $5, $6}')
 if has findmnt; then
   while IFS='|' read -r mount opts; do
     [[ ",$opts," == *,ro,* ]] && warn "Montage en lecture seule: $mount"
@@ -397,7 +413,7 @@ if has systemctl && [[ -d /run/systemd/system ]]; then
    [[ -n "${groups[$group]:-}" ]] || continue
    header "$group"
    active_names=()
-   while IFS='|' read -r status line; do [[ -n "$status" ]] && { printf '%s | %s\n' "$status" "$line"; if [[ "$status" == OK && ( "$group" == SYSTEME || "$group" == SUPERVISION ) ]]; then active_names+=("${line%% |*}"); elif ((!VERBOSE)); then human "$status" "$line"; fi; }; done <<< "${groups[$group]}"
+   while IFS='|' read -r status line; do [[ -n "$status" ]] && { printf '%s | %s\n' "$status" "$line"; if [[ "$status" == OK && ( "$group" == SYSTEME || "$group" == SUPERVISION ) ]]; then active_names+=("${line%% |*}"); else human "$status" "$line"; fi; }; done <<< "${groups[$group]}"
    if ((${#active_names[@]})); then human OK "$(IFS=,; echo "${active_names[*]}")"; fi
  done
  if timers=$(timeout 8s systemctl list-timers --all --no-pager --no-legend 2>/dev/null); then
@@ -418,7 +434,11 @@ if has systemctl && [[ -d /run/systemd/system ]]; then
  while read -r unit rest; do
    [[ "$unit" == *.service ]] || continue
    note "Service en echec: $unit"
-   run systemctl show "$unit" -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts
+   props=$(timeout 8s systemctl show "$unit" -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts -p FragmentPath -p WorkingDirectory 2>/dev/null || true)
+   printf '%s\n' "$props"
+   execpath=$(timeout 3s systemctl show "$unit" -p ExecStart --value 2>/dev/null | sed -nE 's/.*path=([^ ;}]+).*/\1/p' | head -n 1 || true)
+   [[ -z "$execpath" ]] || printf 'Executable ExecStart: %s\n' "$execpath"
+   INCIDENTS+=("$unit | executable=${execpath:-inconnu} | $(grep -E '^(Result|ExecMainStatus|FragmentPath)=' <<< "$props" | paste -sd ";" -)")
    logs=''
    if logs=$(timeout 8s journalctl -u "$unit" --since "$SINCE" --no-pager -n 25 -o short-iso 2>&1); then
      printf '%s\n' "$logs"
@@ -435,7 +455,7 @@ if has systemctl && [[ -d /run/systemd/system ]]; then
    state=$(systemctl show -p ActiveState --value "$unit" 2>/dev/null || true)
    if [[ -z "$state" ]]; then warn "Service introuvable/inaccessible: $unit"
    elif [[ "$state" != active ]]; then note "Service cible $unit: ActiveState=$state"
-   else brief "Service cible $unit actif"; fi
+   else important "Service cible $unit actif"; fi
    run systemctl show "$unit" -p LoadState -p ActiveState -p SubState -p Result -p NRestarts -p ExecMainStatus -p MainPID
    printf '\nJournal service cible (max 60 lignes):\n'
    show_limited 60 journalctl --no-pager --since "$SINCE" -u "$unit" -n 60 -o short-iso
@@ -444,20 +464,20 @@ else skip 'systemd non disponible'; if ((!VERBOSE)); then human NON_TESTE 'syste
 header 'RESEAU / SOCKETS / FIREWALL'
 has ip && { brief "Interfaces: $(ip -br addr | awk '$1!="lo" {print $1 " " $2 " " $3}' | paste -sd ";" -)"; run ip -br addr; run ip route; run ip -6 route; }
 has ss && { if sockets=$(timeout 8s ss -H -lntp 2>&1); then
- while IFS= read -r line; do brief "$line"; done < <(printf '%s\n' "$sockets" | awk 'NF {p=$6; sub(/^users:\(\("/,"",p); sub(/".*/,"",p); if(p=="sshd-session") next; a=$4; sub(/^0\.0\.0\.0:/,"*:",a); sub(/^\[::\]:/,"*:",a); sub(/^\[::1\]:/,"127.0.0.1:",a); print "TCP " a " | " p}' | sort -u | head -n 25)
+ while IFS= read -r line; do important "$line"; done < <(printf '%s\n' "$sockets" | awk 'NF {p=$6; sub(/^users:\(\("/,"",p); sub(/".*/,"",p); if(p=="sshd-session") next; a=$4; sub(/^0\.0\.0\.0:/,"*:",a); sub(/^\[::\]:/,"*:",a); sub(/^\[::1\]:/,"127.0.0.1:",a); print "TCP " a " | " p}' | sort -u)
  else skip 'Sockets TCP indisponibles'; fi; printf '\nSockets TCP en ecoute:\n'; show_limited 100 ss -lntp; printf '\nStatistiques sockets:\n'; run ss -s; }
 if has resolvectl; then show_limited 60 resolvectl status; elif [[ -r /etc/resolv.conf ]]; then run cat /etc/resolv.conf; fi
-if has firewall-cmd; then brief "Firewalld: $(timeout 8s firewall-cmd --state 2>/dev/null || true)"; run firewall-cmd --state; run firewall-cmd --get-active-zones
+if has firewall-cmd; then important "Firewalld: $(timeout 8s firewall-cmd --state 2>/dev/null || true)"; run firewall-cmd --state; run firewall-cmd --get-active-zones
 elif has ufw; then run ufw status
 elif has nft; then printf '[INFO] nftables present; regles non affichees (sensibilite/volume)\n'; fi
 if has getenforce; then run getenforce; fi
 if [[ -n "$HOST" ]]; then
  if has getent; then
-   if dns=$(timeout 8s getent ahosts "$HOST") && [[ -n "$dns" ]]; then printf '%s\n' "$dns" | head -n 6; brief "Resolution DNS: $HOST OK"; printf '[INFO] Verification DNS effectuee\n'; else note "Resolution DNS impossible: $HOST"; fi
+   if dns=$(timeout 8s getent ahosts "$HOST") && [[ -n "$dns" ]]; then printf '%s\n' "$dns" | head -n 6; important "Resolution DNS: $HOST OK"; printf '[INFO] Verification DNS effectuee\n'; else note "Resolution DNS impossible: $HOST"; fi
  fi
  if [[ -n "$PORT" ]]; then
    if has timeout && timeout 4s bash -c 'exec 9<>/dev/tcp/$1/$2' _ "$HOST" "$PORT" 2>/dev/null; then
-     brief "TCP $HOST:$PORT accessible"
+     important "TCP $HOST:$PORT accessible"
    else note "Connexion TCP impossible: $HOST:$PORT (DNS/filtrage/ecoute/route possibles)"; fi
  fi
 fi
@@ -471,7 +491,7 @@ if [[ -n "$URL" ]]; then
      http_code=$(printf '%s' "$curl_result" | sed -n 's/^code=\([0-9][0-9][0-9]\).*/\1/p' | head -1)
      if [[ "$http_code" =~ ^[0-9]{3}$ ]] && ((10#$http_code >= 500)); then note "HTTP $http_code (erreur serveur)"
      elif [[ "$http_code" =~ ^[0-9]{3}$ ]] && ((10#$http_code >= 400)); then warn "HTTP $http_code (selon route et authentification, pas necessairement panne)"
-     else brief "HTTP $http_code : reponse recue, fonctionnalite non garantie"; fi
+     else important "HTTP $http_code : reponse recue, fonctionnalite non garantie"; fi
    fi
  else skip 'curl absent'; fi
 fi
@@ -480,11 +500,15 @@ if has docker; then
  if has timeout && timeout 6s docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
   brief 'Docker daemon accessible'
   show_limited 80 docker ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
-  while IFS='|' read -r name status; do
-    [[ -z "$name" ]] && continue
-    brief "Docker: $name | $status"
-    if [[ "$status" == *unhealthy* || "$status" == Restarting* || "$status" == Dead* ]]; then note "Conteneur Docker: $name ($status)"; fi
-  done < <(timeout 6s docker ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null || true)
+  while IFS='|' read -r name status ports; do
+    [[ -n "$name" ]] || continue
+    important "Docker: $name | $status | $ports"
+    state=$(timeout 5s docker inspect --format '{{.State.Status}}|{{.State.ExitCode}}|{{.State.OOMKilled}}|{{.RestartCount}}|{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$name" 2>/dev/null) || { skip "Etat Docker indisponible: $name"; continue; }
+    IFS='|' read -r phase code oom restarts health <<< "$state"
+    printf 'Docker etat: %s | %s | exit=%s | OOM=%s | restarts=%s | health=%s\n' "$name" "$phase" "$code" "$oom" "$restarts" "$health"
+    if [[ "$health" == unhealthy || "$phase" == restarting || "$phase" == dead || "$oom" == true ]]; then note "Conteneur Docker: $name ($phase, exit=$code, OOM=$oom, health=$health)"
+    elif [[ "$phase" == exited && "$code" != 0 ]]; then warn "Conteneur Docker arrete avec code non nul: $name (exit=$code; arret volontaire possible)"; fi
+  done < <(timeout 6s docker ps -a --format '{{.Names}}|{{.Status}}|{{.Ports}}' 2>/dev/null || true)
  else warn 'Docker installe mais daemon inaccessible ou droits insuffisants'; fi
 else brief 'Docker non installe (non applicable)'; fi
 if has podman; then
@@ -497,9 +521,17 @@ if has journalctl; then
  if errors=$(timeout 8s journalctl --quiet --no-pager --since "$SINCE" -p err -n 80 -o short-iso 2>&1); then
  printf '%s\n' "$errors"
  if [[ -n "$errors" && "$errors" != '-- No entries --' ]]; then
-  interpret "$errors"
-  warn "Erreurs journal systeme recentes (max 80): $(printf '%s\n' "$errors" | wc -l) ligne(s)"
-  [[ ${#INCIDENTS[@]} -gt 0 ]] || INCIDENTS+=("Journal | $(tail -n 1 <<< "$errors")")
+  current_errors=''; historical=0
+  while IFS= read -r entry; do
+    unit=$(sed -nE 's/.*systemd\[1\]: Failed to start ([^ ]+\.service).*/\1/p' <<< "$entry")
+    if [[ -n "$unit" ]] && systemctl is-active --quiet "$unit" 2>/dev/null; then
+      printf 'Historique: %s (service actuellement actif)\n' "$entry"; ((historical+=1))
+    else current_errors+="$entry"$'\n'; fi
+  done <<< "$errors"
+  [[ -z "$current_errors" ]] || interpret "$current_errors"
+  ((historical==0)) || important "Journal: $historical echec(s) de demarrage historique(s), service actuellement actif"
+  warn "Erreurs journal systeme recentes (historiques possibles, max 80): $(printf '%s\n' "$errors" | wc -l) ligne(s)"
+  [[ ${#INCIDENTS[@]} -gt 0 || -z "$current_errors" ]] || INCIDENTS+=("Journal | $(printf '%s' "$current_errors" | tail -n 1)")
  else brief 'Aucune erreur systeme retournee sur la periode'; fi
 else skip 'Lecture journal systeme impossible'; fi
  printf '\nEvenements kernel critiques (filtre, max 50):\n'
@@ -540,15 +572,15 @@ printf 'Aucun changement systeme volontaire n a ete effectue. Rapport confidenti
 
 if ((!VERBOSE)); then
  printf '\nBILAN : %s alerte(s), %s attention(s), %s non teste(s)\n' "${#FINDINGS[@]}" "${#WARNINGS[@]}" "${#SKIPPED[@]}" >&3
- for x in "${FINDINGS[@]:0:4}"; do human ALERTE "$x"; done
+ for x in "${FINDINGS[@]}"; do human ALERTE "$x"; done
  for x in "${INCIDENTS[@]:0:2}"; do human INFO "$x"; done
  if ((${#HINTS[@]})); then
    mapfile -t unique_hints < <(printf '%s\n' "${HINTS[@]}" | sort -u)
    for x in "${unique_hints[@]:0:2}"; do human INFO "Piste: $x"; done
  fi
- for x in "${WARNINGS[@]:0:2}"; do human ATTENTION "$x"; done
- for x in "${SKIPPED[@]:0:1}"; do human NON_TESTE "$x"; done
+ for x in "${WARNINGS[@]}"; do human ATTENTION "$x"; done
+ for x in "${SKIPPED[@]}"; do human NON_TESTE "$x"; done
  if ((${#FINDINGS[@]}==0 && ${#WARNINGS[@]}==0 && ${#SKIPPED[@]}==0)); then human OK 'Aucune anomalie remontee par les controles effectues'; fi
- if ((OMITTED>0 || ${#FINDINGS[@]}>4 || ${#WARNINGS[@]}>2 || ${#SKIPPED[@]}>1)); then human INFO 'Affichage borne : autres details dans le rapport'; fi
+ if ((OMITTED>0)); then human INFO 'Affichage borne : autres details dans le rapport'; fi
  printf '\nRapport technique complet : %s\nUn diagnostic systeme ne valide pas les fonctions metier.\n' "$OUT" >&3
 fi

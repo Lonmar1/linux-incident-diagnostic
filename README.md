@@ -1,4 +1,4 @@
-# Linux Incident Diagnostic — v1.6.0
+# Linux Incident Diagnostic — v1.6.1
 
 Script Bash de prédiagnostic des incidents système et applicatifs sous Linux. Il identifie les services, les ressources, les configurations et les pistes de panne sans réparation automatique ni redémarrage.
 
@@ -13,7 +13,7 @@ wget -qO /tmp/diagnostic.sh https://raw.githubusercontent.com/Lonmar1/linux-inci
 En production, privilégier un dépôt GitLab privé, une URL RAW de version fixe et vérifiée, et contrôler le script avant son exécution. Exemple (URL à adapter) :
 
 ```bash
-wget -qO /tmp/diagnostic.sh 'https://gitlab.example.org/groupe/linux-incident-diagnostic/-/raw/v1.6.0/diagnostic.sh' && less /tmp/diagnostic.sh
+wget -qO /tmp/diagnostic.sh 'https://gitlab.example.org/groupe/linux-incident-diagnostic/-/raw/v1.6.1/diagnostic.sh' && less /tmp/diagnostic.sh
 sudo bash /tmp/diagnostic.sh
 ```
 
@@ -91,3 +91,13 @@ Le script ne modifie volontairement ni configuration ni service, mais écrit un 
 Cible : Debian et RHEL. Les versions précédentes ont été testées sur des VM Debian 13 ; la V1.6 finale reste à valider sur ces VM, ainsi que sur RHEL, Docker, Java et TLS actif. Ne pas assimiler une validation syntaxique à une qualification de production.
 
 Voir `MODE_OPERATOIRE.txt` pour la procédure courte et `CHANGELOG.txt` pour l'historique.
+
+## Qualification v1.6.1
+
+Le quota standard est souple : les informations prioritaires et les anomalies
+peuvent le depasser. Les CA systeme sont exclues du scan TLS generique, mais
+les certificats references par une configuration restent controles. Les
+alertes TLS de meme cible logique et empreinte sont regroupees; les sondes
+restent distinctes. Un code Docker non nul est une attention, car un arret
+volontaire reste possible. Les chemins de configuration ne prouvent pas leur
+activation. RHEL et la regression sur VM Debian restent a qualifier.
