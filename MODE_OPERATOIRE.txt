@@ -1,29 +1,56 @@
-MODE OPERATOIRE - LINUX INCIDENT DIAGNOSTIC v1.0.0
+MODE OPERATOIRE - LINUX INCIDENT DIAGNOSTIC v1.6.0
+================================================
 
-1. Deposer diagnostic.sh dans un depot GitLab prive.
-2. Copier son URL RAW (de preference un tag/version fixe).
-3. Sur le serveur en incident :
+1. DIAGNOSTIC STANDARD (depot GitHub de test)
 
-   wget -qO /tmp/diagnostic.sh 'URL_RAW_GITLAB'
-   less /tmp/diagnostic.sh
-   sudo bash /tmp/diagnostic.sh
+wget -qO /tmp/diagnostic.sh https://raw.githubusercontent.com/Lonmar1/linux-incident-diagnostic/main/diagnostic.sh && bash /tmp/diagnostic.sh
 
-4. Avec un service et une URL de sante :
+En production : utiliser une URL RAW GitLab de confiance, de preference
+un tag fixe, verifier le script avant execution et utiliser sudo si necessaire.
 
-   sudo bash /tmp/diagnostic.sh --service nginx --url https://application.example.org/health
+2. INVESTIGATION COMPLEMENTAIRE
 
-5. Avec une dependance distante :
+Cartographie (applications, configurations, Compose, certificats) :
+bash /tmp/diagnostic.sh --inventory
 
-   sudo bash /tmp/diagnostic.sh --host db.example.org --port 5432
+Recherche approfondie sur les partitions locales :
+bash /tmp/diagnostic.sh --inventory --deep-scan
 
-6. Avec un chemin local :
+Rapport detaille :
+bash /tmp/diagnostic.sh --verbose
 
-   sudo bash /tmp/diagnostic.sh --path /var/lib/application --since '30 minutes ago'
+3. CIBLAGE D'UN INCIDENT (adapter les valeurs)
 
-7. Lire en PRIORITE la section SYNTHESE / LIMITES en fin de rapport.
-   Revenir ensuite sur la section associee a chaque alerte.
+Service :
+bash /tmp/diagnostic.sh --service nginx
 
-8. Ne pas partager le rapport brut sans relire/masquer les informations sensibles.
+URL de sante autorisee :
+bash /tmp/diagnostic.sh --url https://application.example.org/health
 
-ATTENTION : outil d'investigation en lecture seule, sans redemarrage ni correction.
-Un diagnostic systeme normal ne prouve pas que l'application fonctionne.
+Dependance TCP :
+bash /tmp/diagnostic.sh --host db.example.org --port 5432
+
+Certificat et repertoire supplementaire :
+bash /tmp/diagnostic.sh --tls application.example.org:443 --cert-dir /data/certificats
+
+Journaux sur 24 heures :
+bash /tmp/diagnostic.sh --since '24 hours ago'
+
+Aide :
+bash /tmp/diagnostic.sh --help
+
+4. LECTURE DU RESULTAT
+
+- Lire CONCLUSION / LIMITES et les alertes prioritaires.
+- Verifier les preuves et pistes avant toute correction.
+- Consulter le rapport complet dont le chemin est affiche en fin de diagnostic.
+- Si recherche incomplete, utiliser --inventory --deep-scan.
+- Un fichier trouve ne prouve pas son utilisation effective.
+- Absence d'alerte ne signifie pas application fonctionnelle.
+
+5. PRECAUTIONS
+
+Aucun redemarrage ni correction automatique. Le script ecrit un rapport
+et peut effectuer des requetes reseau. Utiliser des cibles autorisees.
+Relire et expurger le rapport avant partage (logs, IP, chemins, secrets).
+Recherche bornee : les montages distants et chemins exclus peuvent manquer.
