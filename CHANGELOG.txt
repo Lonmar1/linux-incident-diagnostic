@@ -50,6 +50,8 @@ v1.6.0 - Cartographie applicative et diagnostic compact
 - Recherche locale partagee : Compose (noms personnalises), configurations et certificats.
 - Priorite TLS : letsencrypt, /etc/tls, /etc/pki/tls, /etc/certs, /etc/ssl.
 - Chemins Java actifs et chemins systemd selectionnes, sans lecture des fichiers de secrets.
-- Vues --inventory, --compose, --configs, --certs ; collecte generale conservee.
+- Modes standard, --inventory (Compose, configurations, TLS) et --verbose.
+- Suppression des vues --compose, --configs et --certs, fusionnees dans --inventory.
+- --deep-scan reste combinable ; collecte generale et options de ciblage conservees.
 - Budget standard de 72 lignes avant conclusion ; rapport complet conserve.
 - Recherche bornee, candidats non assimilables a des configurations actives.

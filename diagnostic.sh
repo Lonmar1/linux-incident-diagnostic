@@ -29,14 +29,13 @@ Usage: bash diagnostic.sh [options]
   --tls HOTE:PORT      Certificat presente avec SNI (repetable)
   --cert-dir CHEMIN    Repertoire supplementaire de certificats (repetable)
   --inventory          Affichage detaille cartographie, Compose et TLS
-  --compose            Affichage cible Compose
-  --configs            Affichage cible configurations
-  --certs              Affichage cible certificats
   --deep-scan          Recherche locale approfondie (120 secondes)
   --verbose            Affiche aussi les commandes et sorties brutes
   --help               Affiche l'aide
 Exemples:
   sudo bash diagnostic.sh
+  sudo bash diagnostic.sh --inventory --deep-scan
+  sudo bash diagnostic.sh --verbose
   sudo bash diagnostic.sh --service nginx --url https://application.example.org/health
   sudo bash diagnostic.sh --host db.example.org --port 5432 --path /var/lib/app
 N'effectue aucune reparation, modification de configuration ni redemarrage.
@@ -55,7 +54,7 @@ while (($#)); do
    --tls|--cert-dir)
      (($# >= 2)) || fail "Valeur manquante pour $1"
      if [[ "$1" == --tls ]]; then [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$ ]] || fail "Cible TLS invalide"; TLS_TARGETS+=("$2"); else [[ "$2" == /* && -d "$2" ]] || fail "Repertoire invalide"; CERT_ROOTS+=("$2"); fi; shift 2;;
-   --inventory|--compose|--configs|--certs) VIEW=${1#--}; shift;;
+   --inventory) VIEW=inventory; shift;;
    --deep-scan) DEEP_SCAN=1; shift;;
    --verbose) VERBOSE=1; shift;;
    --help|-h) usage; exit 0;;
@@ -83,7 +82,7 @@ color=0; [[ -t 3 && -z "${NO_COLOR:-}" ]] && color=1
 visible_section(){
  [[ "$VIEW" == standard || "$CURRENT_SECTION" == CONTEXTE || "$CURRENT_SECTION" == 'CONCLUSION / LIMITES' ]] && return 0
  case "$VIEW:$CURRENT_SECTION" in
- inventory:CARTOGRAPHIE*|inventory:DOCKER*|inventory:CERTIFICATS*|inventory:CONTAINERS|compose:DOCKER*|compose:CONTAINERS|configs:CARTOGRAPHIE*|certs:CERTIFICATS*) return 0;;
+ inventory:CARTOGRAPHIE*|inventory:DOCKER*|inventory:CERTIFICATS*|inventory:CONTAINERS) return 0;;
  esac
  return 1
 }
