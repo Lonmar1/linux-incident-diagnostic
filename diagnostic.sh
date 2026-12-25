@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
-# Linux Incident Diagnostic v1.4 - Debian/RHEL - audit en lecture seule
+# Linux Incident Diagnostic v1.6 - Debian/RHEL - audit en lecture seule
 set -u
 set -o pipefail
 export LC_ALL=C
 umask 077
-DIAG_VERSION='1.4.0'
+DIAG_VERSION='1.6.0'
+VIEW=standard; CURRENT_SECTION=''
+
+DISPLAY_LINES=0; DISPLAY_LIMIT=72; SECTION_LINES=0; SECTION_LIMIT=8; OMITTED=0; FINAL_PHASE=0
+INCIDENTS=(); HINTS=()
 DEEP_SCAN=0
 VERBOSE=0
 TLS_TARGETS=()
@@ -24,7 +28,11 @@ Usage: bash diagnostic.sh [options]
   --output FICHIER     Emplacement du rapport (defaut: /tmp/...)
   --tls HOTE:PORT      Certificat presente avec SNI (repetable)
   --cert-dir CHEMIN    Repertoire supplementaire de certificats (repetable)
-  --deep-scan          Recherche Compose approfondie (120 secondes)
+  --inventory          Affichage detaille cartographie, Compose et TLS
+  --compose            Affichage cible Compose
+  --configs            Affichage cible configurations
+  --certs              Affichage cible certificats
+  --deep-scan          Recherche locale approfondie (120 secondes)
   --verbose            Affiche aussi les commandes et sorties brutes
   --help               Affiche l'aide
 Exemples:
@@ -47,6 +55,7 @@ while (($#)); do
    --tls|--cert-dir)
      (($# >= 2)) || fail "Valeur manquante pour $1"
      if [[ "$1" == --tls ]]; then [[ "$2" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*:[0-9]{1,5}$ ]] || fail "Cible TLS invalide"; TLS_TARGETS+=("$2"); else [[ "$2" == /* && -d "$2" ]] || fail "Repertoire invalide"; CERT_ROOTS+=("$2"); fi; shift 2;;
+   --inventory|--compose|--configs|--certs) VIEW=${1#--}; shift;;
    --deep-scan) DEEP_SCAN=1; shift;;
    --verbose) VERBOSE=1; shift;;
    --help|-h) usage; exit 0;;
@@ -71,13 +80,35 @@ exec 3>&1
 exec >>"$OUT" 2>&1
 if ((VERBOSE)); then exec > >(tee -a "$OUT" >&3) 2>&1; fi
 color=0; [[ -t 3 && -z "${NO_COLOR:-}" ]] && color=1
-human(){ local status="$1"; shift; local c=36; case "$status" in OK) c=32;; ALERTE) c=31;; ATTENTION) c=33;; esac
+visible_section(){
+ [[ "$VIEW" == standard || "$CURRENT_SECTION" == CONTEXTE || "$CURRENT_SECTION" == 'CONCLUSION / LIMITES' ]] && return 0
+ case "$VIEW:$CURRENT_SECTION" in
+ inventory:CARTOGRAPHIE*|inventory:DOCKER*|inventory:CERTIFICATS*|inventory:CONTAINERS|compose:DOCKER*|compose:CONTAINERS|configs:CARTOGRAPHIE*|certs:CERTIFICATS*) return 0;;
+ esac
+ return 1
+}
+human(){ local status="$1"; shift; local c=36
+ if ((!VERBOSE && !FINAL_PHASE)); then
+   printf '[%s] %s\n' "$status" "$*"
+   visible_section || return 0
+   if [[ "$VIEW" == standard ]] && ((DISPLAY_LINES>=DISPLAY_LIMIT || SECTION_LINES>=SECTION_LIMIT)); then ((OMITTED+=1)); return 0; fi
+   ((DISPLAY_LINES+=1)); ((SECTION_LINES+=1))
+ fi
+ case "$status" in OK) c=32;; ALERTE) c=31;; ATTENTION) c=33;; esac
  if ((color)); then printf '\033[%sm[%-10s]\033[0m %s\n' "$c" "$status" "$*" >&3; else printf '[%-10s] %s\n' "$status" "$*" >&3; fi
 }
-brief(){ SUMMARY+=("$*"); if ((!VERBOSE)); then human INFO "$*"; fi; }
+brief(){ printf '[INFO] %s\n' "$*"; SUMMARY+=("$*"); if ((!VERBOSE)); then human INFO "$*"; fi; }
 
 has(){ command -v "$1" >/dev/null 2>&1; }
-header(){ if ((!VERBOSE)); then printf '\n--- %s ---\n' "$1" >&3; fi; printf '\n========== %s ==========\n' "$1"; }
+header(){ CURRENT_SECTION="$1"; SECTION_LINES=0; SECTION_LIMIT=8; case "$1" in
+ 'STOCKAGE ET MONTAGES') SECTION_LIMIT=10;;
+ 'CERTIFICATS TLS / SSL'|'DOCKER COMPOSE / PROJETS'|'CARTOGRAPHIE APPLICATIVE') SECTION_LIMIT=3;;
+ 'TACHES PLANIFIEES') SECTION_LIMIT=3;;
+ 'RESEAU / SOCKETS / FIREWALL') SECTION_LIMIT=6;;
+ esac
+ if ((!VERBOSE)) && visible_section && { [[ "$VIEW" != standard ]] || ((DISPLAY_LINES<DISPLAY_LIMIT)); }; then printf '\n--- %s ---\n' "$1" >&3; ((DISPLAY_LINES+=2)); fi
+ printf '\n========== %s ==========\n' "$1"; }
+
 note(){ FINDINGS+=("$*"); printf '[ALERTE] %s\n' "$*"; }
 warn(){ WARNINGS+=("$*"); printf '[ATTENTION] %s\n' "$*"; }
 skip(){ SKIPPED+=("$*"); printf '[NON TESTE] %s\n' "$*"; }
@@ -92,6 +123,162 @@ brief "Version $DIAG_VERSION | $(hostname -f 2>/dev/null || hostname) | ${PRETTY
 run uname -r
 run uptime
 run who -b
+header 'DOCKER COMPOSE / PROJETS'
+if has docker && timeout 6s docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
+ if projects=$(timeout 8s docker ps -a --filter label=com.docker.compose.project --format '{{.Label "com.docker.compose.project"}} | {{.Label "com.docker.compose.project.working_dir"}} | {{.Label "com.docker.compose.project.config_files"}}' 2>&1); then
+   printf '%s\n' "$projects"; while IFS= read -r line; do [[ -n "$line" ]] && brief "$line"; done < <(printf '%s\n' "$projects" | sort -u)
+ else skip 'Labels Compose indisponibles'; fi
+fi
+# Recherche des montages locaux, y compris partitions dediees.
+if has docker && timeout 5s docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
+ run docker compose ls --all
+fi
+roots=(/)
+if has findmnt; then
+ while IFS= read -r d; do
+   printf -v d '%b' "$d"
+   [[ "$d" == / || ! -d "$d" || "$d" == /var/lib/docker* || "$d" == /var/lib/containers* ]] && continue
+   roots+=("$d")
+ done < <(findmnt -rn -t ext2,ext3,ext4,xfs,btrfs,zfs,f2fs -o TARGET --raw)
+fi
+scan_seconds=15; depth=12
+if ((DEEP_SCAN)); then scan_seconds=120; depth=100; fi
+files=$(timeout "$scan_seconds" find "${roots[@]}" -xdev -maxdepth "$depth"  \( -type d \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /var/lib/docker -o -path /var/lib/containers -o -path /var/lib/containerd -o -name .git -o -name node_modules -o -name .venv -o -name vendor \) -prune \) -o \( \( -type f -o -type l \) \( -iname 'compose*.yml' -o -iname 'compose*.yaml' -o -iname 'docker-compose*.yml' -o -iname 'docker-compose*.yaml' -o -name server.xml -o -name context.xml -o -name catalina.properties -o -name standalone.xml -o -name domain.xml -o -name 'application*.properties' -o -name 'application*.yml' -o -name 'application*.yaml' -o -name httpd.conf -o -name apache2.conf -o -name nginx.conf -o -name my.cnf -o -name postgresql.conf -o -name pg_hba.conf -o -name redis.conf -o -name '*.war' -o -iname '*.crt' -o -iname '*.cer' -o -iname '*.pem' -o -iname '*.cert' -o -iname '*.der' -o -iname '*.p12' -o -iname '*.pfx' -o -iname '*.jks' -o -iname '*.jceks' -o -iname '*.keystore' \) -print \) 2>/dev/null); rc=$?
+all_candidates="$files"
+files=$(printf '%s\n' "$all_candidates" | grep -Ei '/(docker-)?compose[^/]*\.ya?ml$' || true)
+printf '%s\n' "$files"
+if [[ -n "$files" ]]; then
+ while IFS= read -r line; do brief "Candidat Compose (deploiement non confirme): $line"; done < <(sort -u <<< "$files")
+else brief 'Aucun candidat Compose trouve dans le perimetre parcouru'; fi
+((rc==0)) || skip 'Recherche locale Compose/config/TLS partielle (delai ou droits)'
+header 'CARTOGRAPHIE APPLICATIVE'
+for d in /etc/apache2 /etc/httpd /etc/nginx /etc/haproxy /etc/tomcat* /etc/php /etc/php-fpm.d /etc/mysql /etc/my.cnf.d /etc/postgresql /etc/redis; do
+ [[ -d "$d" ]] && brief "Configuration presente (activation non confirmee): $d"
+done
+for d in /etc/apache2/sites-enabled /etc/nginx/sites-enabled /etc/httpd/conf.d /etc/nginx/conf.d; do
+ [[ -d "$d" ]] || continue
+ for f in "$d"/*; do [[ -f "$f" ]] && brief "Configuration candidate: $f"; done
+done
+while IFS= read -r f; do
+ [[ -n "$f" ]] || continue
+ case "$f" in */server.xml|*/context.xml|*/catalina.properties|*/standalone.xml|*/domain.xml|*/application*.properties|*/application*.yml|*/application*.yaml|*/httpd.conf|*/apache2.conf|*/nginx.conf|*/my.cnf|*/postgresql.conf|*/pg_hba.conf|*/redis.conf|*.war) brief "Fichier applicatif candidat: $f";; esac
+done <<< "$all_candidates"
+# Only paths, not full command lines or environment values.
+for proc in /proc/[0-9]*; do
+ [[ -r "$proc/comm" ]] || continue
+ read -r comm < "$proc/comm" || continue
+ case "$comm" in java|apache2|httpd|nginx|haproxy|postgres|mysqld|mariadbd|redis-server|php-fpm*) ;; *) continue;; esac
+ cwd=$(readlink "$proc/cwd" 2>/dev/null || true); exe=$(readlink "$proc/exe" 2>/dev/null || true)
+ [[ -n "$exe" ]] && printf '%s | executable: %s | cwd: %s\n' "$comm" "$exe" "$cwd"
+ if [[ "$comm" == java ]]; then
+  while IFS= read -r -d '' arg; do
+   case "$arg" in -Dcatalina.base=*|-Dcatalina.home=*|-Djboss.server.base.dir=*|-Dspring.config.location=*|-Dspring.config.additional-location=*)
+     val=${arg#*=}; [[ "$val" == /* && -e "$val" ]] && brief "Java chemin actif: $val";;
+    /*.jar|/*.war|/*/server.xml) [[ -f "$arg" ]] && brief "Java fichier actif: $arg";; esac
+  done < "$proc/cmdline"
+ fi
+done
+if has systemctl; then
+ for unit in "$SERVICE" apache2 httpd nginx haproxy tomcat tomcat9 tomcat10 wildfly mariadb mysql postgresql redis; do
+  [[ -n "$unit" ]] || continue
+  props=$(timeout 2s systemctl show "$unit" -p FragmentPath -p WorkingDirectory -p EnvironmentFiles 2>/dev/null || true)
+  while IFS= read -r prop; do
+   [[ "$prop" == *=/* ]] && brief "$unit | $prop"
+  done <<< "$props"
+ done
+fi
+header 'CERTIFICATS TLS / SSL'
+if has openssl; then
+ declare -A cert_seen=() cert_ref=() cert_fp=() cert_end=() fp_first=()
+ cert_count=0
+ cert_info(){
+   local file="$1" data fp end days status now epoch real
+   real=$(readlink -f -- "$file" 2>/dev/null) || return
+   [[ -f "$real" && -r "$real" ]] || return
+   [[ -z "${cert_seen[$real]:-}" ]] || return
+   cert_seen[$real]=1
+   data=$(timeout 3s openssl x509 -in "$real" -noout -subject -issuer -enddate -fingerprint -sha256 2>/dev/null) || data=$(timeout 3s openssl x509 -inform DER -in "$real" -noout -subject -issuer -enddate -fingerprint -sha256 2>/dev/null) || return
+   fp=$(sed -n 's/.*Fingerprint=//p' <<< "$data")
+   end=$(sed -n 's/^notAfter=//p' <<< "$data")
+   epoch=$(date -d "$end" +%s 2>/dev/null) || return
+   now=$(date +%s); days=$(( (epoch-now)/86400 )); status=OK
+   ((epoch<=now)) && status=EXPIRE
+   if ((epoch>now && days<=30)); then status=BIENTOT; fi
+   if [[ -n "$fp" ]]; then if [[ -n "${fp_first[$fp]:-}" ]]; then brief "Doublon X509: $file = ${fp_first[$fp]}"; else fp_first[$fp]="$file"; fi; fi
+   cert_fp[$real]="$fp"; cert_end[$real]="$end"; ((cert_count+=1))
+   printf '%s | %s | %s\n%s\n' "$status" "$real" "$days jours" "$data"
+   if [[ -n "${cert_ref[$real]:-}" ]]; then
+     brief "CONFIG: $file | $status | $end | ${cert_ref[$real]}"
+      : # Une reference textuelle seule ne confirme pas son activation.
+   elif [[ "$status" != OK ]]; then brief "DISQUE: $file | $status | $end (usage non confirme)"
+   else brief "DISQUE: $file | valide jusqu'au $end"; fi
+ }
+ # Directives textuelles usuelles; jamais afficher les cles ou le contenu des PEM.
+ config_roots=(); for d in /etc/apache2 /etc/httpd /etc/nginx /etc/haproxy; do [[ -d "$d" ]] && config_roots+=("$d"); done
+ if ((${#config_roots[@]})); then
+   refs=$(timeout 8s grep -rIHnE '^[[:space:]]*(SSLCertificateFile|ssl_certificate|bind)[[:space:]]' "${config_roots[@]}" 2>/dev/null); rc=$?
+   ((rc<=1)) || skip 'Recherche directives TLS partielle'
+   while IFS= read -r line; do
+     [[ -n "$line" ]] || continue
+     loc=${line%%:*}; rest=${line#*:}; lineno=${rest%%:*}; directive=${rest#*:}
+     path=$(awk '{if(tolower($1)=="sslcertificatefile" || $1=="ssl_certificate") print $2; else if($1=="bind") for(i=2;i<NF;i++) if($i=="crt") {print $(i+1);break}}' <<< "$directive")
+     path=${path%\;}; path=${path%\"}; path=${path#\"}
+     [[ -n "$path" ]] || continue
+     if [[ "$path" != /* || "$path" == *'$'* ]]; then brief "Directive non resolue: $loc:$lineno"; continue; fi
+     if [[ -f "$path" ]]; then real=$(readlink -f -- "$path"); cert_ref[$real]="${cert_ref[$real]:-} $loc:$lineno"
+     else brief "Reference a verifier: $loc:$lineno -> $path (absent ou repertoire)"; fi
+   done <<< "$refs"
+ fi
+ for file in "${!cert_ref[@]}"; do cert_info "$file"; done
+ roots_tls=(); for d in /etc/letsencrypt /etc/tls /etc/pki/tls /etc/certs /etc/ssl /etc/pki /etc/apache2 /etc/httpd /etc/nginx /etc/haproxy /opt /srv /data /var/www "${CERT_ROOTS[@]}"; do [[ -d "$d" ]] && roots_tls+=("$d"); done
+ if ((${#roots_tls[@]})) || [[ -n "$all_candidates" ]]; then
+   files_tls=""; rc=0
+   if ((${#roots_tls[@]})); then files_tls=$(timeout 10s find "${roots_tls[@]}" -xdev -maxdepth 7 \( -type d \( -name .git -o -name node_modules -o -name .venv -o -name site-packages -o -name vendor -o -name private -o -name certs -path /etc/ssl/certs -o -name ca-trust \) -prune \) -o \( \( -type f -o -type l \) \( -iname '*.crt' -o -iname '*.cer' -o -iname '*.pem' -o -iname '*.der' -o -iname '*.p12' -o -iname '*.pfx' -o -iname '*.jks' -o -iname '*.cert' -o -iname '*.jceks' -o -iname '*.keystore' \) -print \) 2>/dev/null); rc=$?
+   fi
+   ((rc==0)) || skip 'Inventaire TLS partiel (delai ou droits)'
+   files_tls=$( { printf '%s\n' "$files_tls"; printf '%s\n' "$all_candidates" | grep -Ei '\.(crt|cer|pem|cert|der|p12|pfx|jks|jceks|keystore)$' || true; } | awk 'NF && !seen[$0]++')
+   scanned=0
+   while IFS= read -r file; do
+     [[ -n "$file" ]] || continue
+     if [[ -L "$file" && ! -e "$file" ]]; then brief "Lien certificat casse (usage non confirme): $file"; continue; fi
+     ((scanned+=1)); if ((scanned>150 && !DEEP_SCAN || scanned>500)); then skip 'Inventaire TLS borne (150 candidats, 500 en deep-scan)'; break; fi
+     case "$file" in *.p12|*.pfx|*.jks|*.jceks|*.keystore) brief "Keystore: $file (non ouvert, mot de passe possible)";; *) cert_info "$file";; esac
+   done <<< "$files_tls"
+ fi
+ brief "Certificats X509 lisibles inventories: $cert_count (premier certificat de chaque fichier)"
+ # Cibles explicites SNI; test local par defaut si 443 est en ecoute.
+ if has ss && timeout 3s ss -H -lnt 'sport = :443' 2>/dev/null | grep -q .; then
+   TLS_TARGETS+=("$(hostname -f 2>/dev/null || hostname):443@local")
+   if has apache2ctl || has apachectl; then
+     ctl=apachectl; has apache2ctl && ctl=apache2ctl
+     vhosts=$(timeout 5s "$ctl" -S 2>&1 || true); printf '%s\n' "$vhosts"
+     while read -r name; do
+       [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] && TLS_TARGETS+=("$name:443@local")
+     done < <(awk '/port 443 namevhost/ {print $4} /:443[[:space:]]+[^ ]+/ && $2 != "is" {print $2}' <<< "$vhosts" | sort -u | head -n 12)
+   fi
+ fi
+ ((${#TLS_TARGETS[@]})) || brief 'Aucun endpoint TLS cible (non applicable au test reseau)' 
+ declare -A tested_tls=()
+ for target in "${TLS_TARGETS[@]}"; do
+   [[ -z "${tested_tls[$target]:-}" ]] || continue
+   tested_tls[$target]=1
+   name=${target%:*}; port=${target##*:}; connect="$target"
+   if [[ "$target" == *@local ]]; then port=443; connect=127.0.0.1:443; fi
+   data=$(timeout 6s openssl s_client -connect "$connect" -servername "$name" </dev/null 2>/dev/null | openssl x509 -noout -subject -enddate -fingerprint -sha256 2>/dev/null); rc=$?
+   if [[ -z "$data" ]]; then
+     if [[ "$target" == *@local ]]; then brief "TLS non confirme: $target (port ouvert, protocole ou SNI a verifier)"; else warn "TLS non obtenu: $target (cible explicite)"; fi
+     continue
+   fi
+   fp=$(sed -n 's/.*Fingerprint=//p' <<< "$data"); end=$(sed -n 's/^notAfter=//p' <<< "$data")
+   brief "PRESENTE: $target | $end"; printf '%s\n' "$data"
+   epoch=$(date -d "$end" +%s 2>/dev/null || echo 0); now=$(date +%s)
+   if ((epoch>0 && epoch<=now)); then note "Certificat presente expire: $target"; elif ((epoch>0 && epoch-now<=2592000)); then warn "Certificat presente expire sous 30 jours: $target"; fi
+   matched=0; for file in "${!cert_fp[@]}"; do if [[ -n "$fp" && "${cert_fp[$file]}" == "$fp" ]]; then brief "EMPREINTE IDENTIQUE: $file"; matched=1; fi; done
+   ((matched)) || brief 'Aucun fichier inventorie avec cette empreinte'
+ done
+ brief 'TLS: empreinte identique ne prouve pas le chemin charge; chaine et confiance non validees ici.'
+else skip 'Audit TLS: openssl absent'; fi
+
 header 'STOCKAGE ET MONTAGES'
 run df -hPT
 if disk=$(timeout 8s df -hPT -x tmpfs -x devtmpfs 2>&1); then
@@ -136,7 +323,7 @@ run cat /proc/pressure/memory
 run cat /proc/pressure/io
 run cat /proc/loadavg
 for metric in cpu mem; do
- brief "Top 3 $metric (CPU moyenne depuis lancement): $(ps -eo pid,%cpu,%mem,comm --sort=-%$metric | awk 'NR>1 && NR<=4 {printf "%s[%s] CPU:%s%% RAM:%s%%; ",$4,$1,$2,$3}')"
+ brief "Top 3 $metric (CPU moyenne depuis lancement): $(ps -eo pid,ppid,%cpu,%mem,comm --sort=-%$metric | awk -v self="$$" 'NR>1 && $1!=self && $2!=self && $5!="ps" && $5!="awk" && $5!="bash" && n++<3 {printf "%s[%s] CPU:%s%% RAM:%s%%; ",$5,$1,$3,$4}')"
 done
 run ps -eo pid,ppid,stat,%cpu,%mem,comm --sort=-%cpu
 run ps -eo pid,ppid,stat,%cpu,%mem,comm --sort=-%mem
@@ -151,7 +338,7 @@ interpret(){
  local logs="$1" pattern explanation action
  while IFS='|' read -r pattern explanation action; do
    if grep -Eiq "$pattern" <<< "$logs"; then
-     brief "Piste: $explanation | $action"
+     HINTS+=("$explanation | $action"); printf 'Piste: %s | %s\n' "$explanation" "$action"
      printf 'Signature: %s\n' "$pattern"
    fi
  done <<'SIGNATURES'
@@ -172,7 +359,7 @@ SIGNATURES
 header 'SYSTEMD / SERVICES / TIMERS' 
 if has systemctl && [[ -d /run/systemd/system ]]; then
  run systemctl is-system-running
- brief "Etat systemd: $(timeout 8s systemctl is-system-running 2>/dev/null || true)"
+ sys_state=$(timeout 8s systemctl is-system-running 2>/dev/null || true); brief "Etat systemd: ${sys_state:-inconnu}"
  run systemctl --no-pager --plain --failed
  printf '\nServices actifs (max 80):\n'
  show_limited 83 systemctl --no-pager --plain list-units --type=service --state=running
@@ -185,6 +372,7 @@ if has systemctl && [[ -d /run/systemd/system ]]; then
  while read -r unit enabled; do
    [[ "$unit" == *.service && "$unit" != *@.service ]] || continue
    [[ "$enabled" != alias ]] || continue
+   [[ "$unit" != sshd-keygen.service && "$unit" != sshd@sshd-keygen.service ]] || continue
    case "$unit" in
      apache*|httpd*|nginx*|haproxy*|caddy*|traefik*|tomcat*|php*fpm*|gunicorn*|uvicorn*|nodejs*|postgresql*|mariadb*|mysql*|mongod*|oracle*|redis*|memcached*|rabbitmq*|kafka*|docker*|podman*|containerd*|zabbix*|prometheus*|grafana*|alloy*|node-exporter*|ssh*|cron*|chrony*|snmpd*|firewalld*|fail2ban*) ;;
      *) [[ -f "/etc/systemd/system/$unit" || -f "/usr/local/lib/systemd/system/$unit" ]] || continue;;
@@ -209,7 +397,9 @@ if has systemctl && [[ -d /run/systemd/system ]]; then
  for group in 'APPLICATIONS' 'BASES DE DONNEES / CACHE' 'SYSTEME' 'SUPERVISION' 'CONTENEURS'; do
    [[ -n "${groups[$group]:-}" ]] || continue
    header "$group"
-   while IFS='|' read -r status line; do [[ -n "$status" ]] && { printf '%s | %s\n' "$status" "$line"; if ((!VERBOSE)); then human "$status" "$line"; fi; }; done <<< "${groups[$group]}"
+   active_names=()
+   while IFS='|' read -r status line; do [[ -n "$status" ]] && { printf '%s | %s\n' "$status" "$line"; if [[ "$status" == OK && ( "$group" == SYSTEME || "$group" == SUPERVISION ) ]]; then active_names+=("${line%% |*}"); elif ((!VERBOSE)); then human "$status" "$line"; fi; }; done <<< "${groups[$group]}"
+   if ((${#active_names[@]})); then human OK "$(IFS=,; echo "${active_names[*]}")"; fi
  done
  if timers=$(timeout 8s systemctl list-timers --all --no-pager --no-legend 2>/dev/null); then
    header 'TACHES PLANIFIEES'
@@ -219,7 +409,7 @@ if has systemctl && [[ -d /run/systemd/system ]]; then
      fragment=$(timeout 2s systemctl show "$timer" -p FragmentPath --value 2>/dev/null || true)
      if [[ "$fragment" == /etc/systemd/system/* || "$fragment" == /usr/local/* ]]; then
        next=$(timeout 2s systemctl show "$timer" -p NextElapseUSecRealtime --value 2>/dev/null || true)
-       brief "$timer | prochain: ${next:-non determine}"
+       timer_state=$(timeout 2s systemctl show "$timer" -p SubState --value 2>/dev/null || true); brief "$timer | ${timer_state:-inconnu} | prochain: ${next:-non determine}"
      else ((count_system+=1)); fi
    done < <(awk 'NF && $(NF-1) ~ /\.timer$/ {print $(NF-1)}' <<< "$timers")
    brief "$count_system timers hors unites locales (rapport complet)"
@@ -230,11 +420,15 @@ if has systemctl && [[ -d /run/systemd/system ]]; then
    [[ "$unit" == *.service ]] || continue
    note "Service en echec: $unit"
    run systemctl show "$unit" -p Result -p ExecMainCode -p ExecMainStatus -p NRestarts
+   logs=''
    if logs=$(timeout 8s journalctl -u "$unit" --since "$SINCE" --no-pager -n 25 -o short-iso 2>&1); then
-     printf '%s\n' "$logs"; while IFS= read -r line; do brief "$line"; done < <(printf '%s\n' "$logs" | tail -n 5)
+     printf '%s\n' "$logs"
+     evidence=$(grep -Ei 'Unable to locate executable|Failed at step|No space left|Permission denied|Address already in use|out of memory|certificate.*expired|connection refused|timed out|203/EXEC|200/CHDIR' <<< "$logs" | head -n 1 || true)
+     [[ -n "$evidence" ]] || evidence=$(tail -n 1 <<< "$logs")
+     INCIDENTS+=("$unit | $evidence")
    else skip "Journal inaccessible: $unit"; fi
    interpret "${logs:-}"
-   brief "Investigation: journalctl -u $unit -n 100 --no-pager"
+   printf 'Investigation: journalctl -u %s -n 100 --no-pager\n' "$unit"
  done <<< "$failed"
  else skip 'Liste des services en echec inaccessible'; fi
  if [[ -n "$SERVICE" ]]; then
@@ -290,7 +484,7 @@ if has docker; then
   while IFS='|' read -r name status; do
     [[ -z "$name" ]] && continue
     brief "Docker: $name | $status"
-    if [[ "$status" == *unhealthy* || "$status" == Exited* || "$status" == Restarting* || "$status" == Dead* ]]; then note "Conteneur Docker: $name ($status)"; fi
+    if [[ "$status" == *unhealthy* || "$status" == Restarting* || "$status" == Dead* ]]; then note "Conteneur Docker: $name ($status)"; fi
   done < <(timeout 6s docker ps -a --format '{{.Names}}|{{.Status}}' 2>/dev/null || true)
  else warn 'Docker installe mais daemon inaccessible ou droits insuffisants'; fi
 else brief 'Docker non installe (non applicable)'; fi
@@ -298,120 +492,6 @@ if has podman; then
  printf '\nPodman (contexte utilisateur courant, max 60):\n'
  show_limited 63 podman ps -a --format 'table {{.Names}}\t{{.Status}}\t{{.Ports}}'
 fi
-header 'DOCKER COMPOSE / PROJETS'
-if has docker && timeout 6s docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
- if projects=$(timeout 8s docker ps -a --filter label=com.docker.compose.project --format '{{.Label "com.docker.compose.project"}} | {{.Label "com.docker.compose.project.working_dir"}} | {{.Label "com.docker.compose.project.config_files"}}' 2>&1); then
-   printf '%s\n' "$projects"; while IFS= read -r line; do [[ -n "$line" ]] && brief "$line"; done < <(printf '%s\n' "$projects" | sort -u)
- else skip 'Labels Compose indisponibles'; fi
-fi
-# Recherche des montages locaux, y compris partitions dediees.
-if has docker && timeout 5s docker info --format '{{.ServerVersion}}' >/dev/null 2>&1; then
- run docker compose ls --all
-fi
-roots=(/)
-if has findmnt; then
- while IFS= read -r d; do
-   [[ "$d" == / || ! -d "$d" || "$d" == /var/lib/docker* || "$d" == /var/lib/containers* ]] && continue
-   roots+=("$d")
- done < <(findmnt -rn -t ext2,ext3,ext4,xfs,btrfs,zfs,f2fs -o TARGET)
-fi
-scan_seconds=15; depth=12
-if ((DEEP_SCAN)); then scan_seconds=120; depth=50; fi
-files=$(timeout "$scan_seconds" find "${roots[@]}" -xdev -maxdepth "$depth"  \( -type d \( -path /proc -o -path /sys -o -path /dev -o -path /run -o -path /var/lib/docker -o -path /var/lib/containers -o -path /var/lib/containerd -o -name .git -o -name node_modules -o -name .venv -o -name vendor \) -prune \) -o \( -type f \( -name compose.yml -o -name compose.yaml -o -name docker-compose.yml -o -name docker-compose.yaml \) -print \) 2>/dev/null); rc=$?
-printf '%s\n' "$files"
-if [[ -n "$files" ]]; then
- while IFS= read -r line; do brief "Fichier trouve (deploiement non confirme): $line"; done < <(sort -u <<< "$files" | head -n 30)
-else brief 'Aucun fichier Compose standard trouve dans le perimetre parcouru'; fi
-((rc==0)) || skip 'Recherche Compose partielle (delai ou droits)'
-header 'CERTIFICATS TLS / SSL'
-if has openssl; then
- declare -A cert_seen=() cert_ref=() cert_fp=() cert_end=() fp_first=()
- cert_count=0
- cert_info(){
-   local file="$1" data fp end days status now epoch real
-   real=$(readlink -f -- "$file" 2>/dev/null) || return
-   [[ -f "$real" && -r "$real" ]] || return
-   [[ -z "${cert_seen[$real]:-}" ]] || return
-   cert_seen[$real]=1
-   data=$(timeout 3s openssl x509 -in "$real" -noout -subject -issuer -enddate -fingerprint -sha256 2>/dev/null) || data=$(timeout 3s openssl x509 -inform DER -in "$real" -noout -subject -issuer -enddate -fingerprint -sha256 2>/dev/null) || return
-   fp=$(sed -n 's/.*Fingerprint=//p' <<< "$data")
-   end=$(sed -n 's/^notAfter=//p' <<< "$data")
-   epoch=$(date -d "$end" +%s 2>/dev/null) || return
-   now=$(date +%s); days=$(( (epoch-now)/86400 )); status=OK
-   ((epoch<=now)) && status=EXPIRE
-   if ((epoch>now && days<=30)); then status=BIENTOT; fi
-   if [[ -n "$fp" ]]; then if [[ -n "${fp_first[$fp]:-}" ]]; then brief "Doublon X509: $file = ${fp_first[$fp]}"; else fp_first[$fp]="$file"; fi; fi
-   cert_fp[$real]="$fp"; cert_end[$real]="$end"; ((cert_count+=1))
-   printf '%s | %s | %s\n%s\n' "$status" "$real" "$days jours" "$data"
-   if [[ -n "${cert_ref[$real]:-}" ]]; then
-     brief "CONFIG: $file | $status | $end | ${cert_ref[$real]}"
-      : # Une reference textuelle seule ne confirme pas son activation.
-   elif [[ "$status" != OK ]]; then brief "DISQUE: $file | $status | $end (usage non confirme)"
-   else brief "DISQUE: $file | valide jusqu'au $end"; fi
- }
- # Directives textuelles usuelles; jamais afficher les cles ou le contenu des PEM.
- config_roots=(); for d in /etc/apache2 /etc/httpd /etc/nginx /etc/haproxy; do [[ -d "$d" ]] && config_roots+=("$d"); done
- if ((${#config_roots[@]})); then
-   refs=$(timeout 8s grep -rIHnE '^[[:space:]]*(SSLCertificateFile|ssl_certificate|bind)[[:space:]]' "${config_roots[@]}" 2>/dev/null); rc=$?
-   ((rc<=1)) || skip 'Recherche directives TLS partielle'
-   while IFS= read -r line; do
-     [[ -n "$line" ]] || continue
-     loc=${line%%:*}; rest=${line#*:}; lineno=${rest%%:*}; directive=${rest#*:}
-     path=$(awk '{if(tolower($1)=="sslcertificatefile" || $1=="ssl_certificate") print $2; else if($1=="bind") for(i=2;i<NF;i++) if($i=="crt") {print $(i+1);break}}' <<< "$directive")
-     path=${path%\;}; path=${path%\"}; path=${path#\"}
-     [[ -n "$path" ]] || continue
-     if [[ "$path" != /* || "$path" == *'$'* ]]; then brief "Directive non resolue: $loc:$lineno"; continue; fi
-     if [[ -f "$path" ]]; then real=$(readlink -f -- "$path"); cert_ref[$real]="${cert_ref[$real]:-} $loc:$lineno"
-     else brief "Reference a verifier: $loc:$lineno -> $path (absent ou repertoire)"; fi
-   done <<< "$refs"
- fi
- for file in "${!cert_ref[@]}"; do cert_info "$file"; done
- roots_tls=(); for d in /etc/ssl /etc/pki /etc/letsencrypt /etc/apache2 /etc/httpd /etc/nginx /etc/haproxy /opt /srv /var/www "${CERT_ROOTS[@]}"; do [[ -d "$d" ]] && roots_tls+=("$d"); done
- if ((${#roots_tls[@]})); then
-   files_tls=$(timeout 10s find "${roots_tls[@]}" -xdev -maxdepth 7 \( -type d \( -name .git -o -name node_modules -o -name .venv -o -name site-packages -o -name vendor -o -name private -o -name certs -path /etc/ssl/certs -o -name ca-trust \) -prune \) -o \( \( -type f -o -type l \) \( -iname '*.crt' -o -iname '*.cer' -o -iname '*.pem' -o -iname '*.der' -o -iname '*.p12' -o -iname '*.pfx' -o -iname '*.jks' \) -print \) 2>/dev/null); rc=$?
-   ((rc==0)) || skip 'Inventaire TLS partiel (delai ou droits)'
-   scanned=0
-   while IFS= read -r file; do
-     [[ -n "$file" ]] || continue
-     if [[ -L "$file" && ! -e "$file" ]]; then brief "Lien certificat casse (usage non confirme): $file"; continue; fi
-     ((scanned+=1)); if ((scanned>150)); then skip 'Inventaire TLS limite a 150 candidats'; break; fi
-     case "$file" in *.p12|*.pfx|*.jks) brief "Keystore: $file (non ouvert, mot de passe possible)";; *) cert_info "$file";; esac
-   done <<< "$files_tls"
- fi
- brief "Certificats X509 lisibles inventories: $cert_count (premier certificat de chaque fichier)"
- # Cibles explicites SNI; test local par defaut si 443 est en ecoute.
- if has ss && timeout 3s ss -H -lnt 'sport = :443' 2>/dev/null | grep -q .; then
-   TLS_TARGETS+=("$(hostname -f 2>/dev/null || hostname):443@local")
-   if has apache2ctl || has apachectl; then
-     ctl=apachectl; has apache2ctl && ctl=apache2ctl
-     vhosts=$(timeout 5s "$ctl" -S 2>&1 || true); printf '%s\n' "$vhosts"
-     while read -r name; do
-       [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] && TLS_TARGETS+=("$name:443@local")
-     done < <(awk '/port 443 namevhost/ {print $4} /:443[[:space:]]+[^ ]+/ && $2 != "is" {print $2}' <<< "$vhosts" | sort -u | head -n 12)
-   fi
- fi
- ((${#TLS_TARGETS[@]})) || brief 'Aucun endpoint TLS cible (non applicable au test reseau)' 
- declare -A tested_tls=()
- for target in "${TLS_TARGETS[@]}"; do
-   [[ -z "${tested_tls[$target]:-}" ]] || continue
-   tested_tls[$target]=1
-   name=${target%:*}; port=${target##*:}; connect="$target"
-   if [[ "$target" == *@local ]]; then port=443; connect=127.0.0.1:443; fi
-   data=$(timeout 6s openssl s_client -connect "$connect" -servername "$name" </dev/null 2>/dev/null | openssl x509 -noout -subject -enddate -fingerprint -sha256 2>/dev/null); rc=$?
-   if [[ -z "$data" ]]; then
-     if [[ "$target" == *@local ]]; then brief "TLS non confirme: $target (port ouvert, protocole ou SNI a verifier)"; else warn "TLS non obtenu: $target (cible explicite)"; fi
-     continue
-   fi
-   fp=$(sed -n 's/.*Fingerprint=//p' <<< "$data"); end=$(sed -n 's/^notAfter=//p' <<< "$data")
-   brief "PRESENTE: $target | $end"; printf '%s\n' "$data"
-   epoch=$(date -d "$end" +%s 2>/dev/null || echo 0); now=$(date +%s)
-   if ((epoch>0 && epoch<=now)); then note "Certificat presente expire: $target"; elif ((epoch>0 && epoch-now<=2592000)); then warn "Certificat presente expire sous 30 jours: $target"; fi
-   matched=0; for file in "${!cert_fp[@]}"; do if [[ -n "$fp" && "${cert_fp[$file]}" == "$fp" ]]; then brief "EMPREINTE IDENTIQUE: $file"; matched=1; fi; done
-   ((matched)) || brief 'Aucun fichier inventorie avec cette empreinte'
- done
- brief 'TLS: empreinte identique ne prouve pas le chemin charge; chaine et confiance non validees ici.'
-else skip 'Audit TLS: openssl absent'; fi
-
 header 'JOURNAUX / KERNEL'
 if has journalctl; then
  printf '\nJournal erreurs systeme depuis %s (max 80 lignes):\n' "$SINCE"
@@ -420,7 +500,7 @@ if has journalctl; then
  if [[ -n "$errors" && "$errors" != '-- No entries --' ]]; then
   interpret "$errors"
   warn "Erreurs journal systeme recentes (max 80): $(printf '%s\n' "$errors" | wc -l) ligne(s)"
-  while IFS= read -r line; do brief "$line"; done < <(printf '%s\n' "$errors" | tail -n 3)
+  [[ ${#INCIDENTS[@]} -gt 0 ]] || INCIDENTS+=("Journal | $(tail -n 1 <<< "$errors")")
  else brief 'Aucune erreur systeme retournee sur la periode'; fi
 else skip 'Lecture journal systeme impossible'; fi
  printf '\nEvenements kernel critiques (filtre, max 50):\n'
@@ -449,7 +529,8 @@ if has timedatectl; then run timedatectl status; brief "Synchronisation NTP: $(t
 run cat /proc/sys/fs/file-nr
 run cat /proc/sys/fs/file-max
 run cat /proc/sys/kernel/pid_max
-header 'SYNTHESE / LIMITES'
+FINAL_PHASE=1
+header 'CONCLUSION / LIMITES'
 printf 'Alertes: %s | Attentions: %s | Tests indisponibles: %s\n' "${#FINDINGS[@]}" "${#WARNINGS[@]}" "${#SKIPPED[@]}"
 for x in "${FINDINGS[@]}"; do printf '[ALERTE] %s\n' "$x"; done
 for x in "${WARNINGS[@]}"; do printf '[ATTENTION] %s\n' "$x"; done
@@ -460,8 +541,15 @@ printf 'Aucun changement systeme volontaire n a ete effectue. Rapport confidenti
 
 if ((!VERBOSE)); then
  printf '\nBILAN : %s alerte(s), %s attention(s), %s non teste(s)\n' "${#FINDINGS[@]}" "${#WARNINGS[@]}" "${#SKIPPED[@]}" >&3
- for x in "${FINDINGS[@]}"; do human ALERTE "$x"; done
- for x in "${WARNINGS[@]}"; do human ATTENTION "$x"; done
- for x in "${SKIPPED[@]}"; do human NON_TESTE "$x"; done
+ for x in "${FINDINGS[@]:0:4}"; do human ALERTE "$x"; done
+ for x in "${INCIDENTS[@]:0:2}"; do human INFO "$x"; done
+ if ((${#HINTS[@]})); then
+   mapfile -t unique_hints < <(printf '%s\n' "${HINTS[@]}" | sort -u)
+   for x in "${unique_hints[@]:0:2}"; do human INFO "Piste: $x"; done
+ fi
+ for x in "${WARNINGS[@]:0:2}"; do human ATTENTION "$x"; done
+ for x in "${SKIPPED[@]:0:1}"; do human NON_TESTE "$x"; done
+ if ((${#FINDINGS[@]}==0 && ${#WARNINGS[@]}==0 && ${#SKIPPED[@]}==0)); then human OK 'Aucune anomalie remontee par les controles effectues'; fi
+ if ((OMITTED>0 || ${#FINDINGS[@]}>4 || ${#WARNINGS[@]}>2 || ${#SKIPPED[@]}>1)); then human INFO 'Affichage borne : autres details dans le rapport'; fi
  printf '\nRapport technique complet : %s\nUn diagnostic systeme ne valide pas les fonctions metier.\n' "$OUT" >&3
 fi

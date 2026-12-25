@@ -15,7 +15,6 @@ V1.2.0
 Limites : inventaire non exhaustif, Podman rootless non couvert globalement,
 correlation causale non automatique. Validation systemd/Docker sur VM requise.
 
-
 V1.3.0
 - Classification des services, exclusion des alias, instances systemd chargees.
 - Identification des oneshot statiques et affichage limite des timers.
@@ -35,3 +34,22 @@ v1.4.0
 - Inodes, top processus, timers locaux, regroupement des sockets.
 - Pistes dans les journaux texte recents et fichiers de configuration modifies.
 - Limites: pas de validation de chaine/cle privee ni de configuration active exhaustive; recherche bornee, logs applicatifs non filtres par date de ligne.
+
+v1.5.0
+- Affichage standard borne: budget de 62 lignes avant conclusion, quotas par section.
+- Regroupement des services systeme et supervision actifs.
+- Conclusion reservee aux alertes, preuves journal et pistes heuristiques.
+- Details supplementaires conserves dans le rapport technique.
+- Filtrage partiel des processus de collecte dans le top CPU/RAM.
+- Etat des timers locaux; conteneurs arretes non automatiquement en alerte.
+- Tests: bash -n et execution Debian 13 en conteneur (57 lignes).
+- A valider: systemd reel, Docker, RHEL, TLS et serveurs charges.
+
+v1.6.0 - Cartographie applicative et diagnostic compact
+- Reprend les changements v1.5.0.
+- Recherche locale partagee : Compose (noms personnalises), configurations et certificats.
+- Priorite TLS : letsencrypt, /etc/tls, /etc/pki/tls, /etc/certs, /etc/ssl.
+- Chemins Java actifs et chemins systemd selectionnes, sans lecture des fichiers de secrets.
+- Vues --inventory, --compose, --configs, --certs ; collecte generale conservee.
+- Budget standard de 72 lignes avant conclusion ; rapport complet conserve.
+- Recherche bornee, candidats non assimilables a des configurations actives.
